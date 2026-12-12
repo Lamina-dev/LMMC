@@ -1,0 +1,5 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(LMMCDecimal CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/LMMCNumericTargets.cmake")
+check_required_components(LMMCNumeric)

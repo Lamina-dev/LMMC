@@ -1,5 +1,5 @@
 DOXYFILE_ENCODING      = UTF-8
-PROJECT_NAME           = "LMMC"
+PROJECT_NAME           = "LMMC Decimal and Numeric"
 PROJECT_BRIEF          = "Lamina Mathematic core"
 PROJECT_LOGO           =
 PROJECT_ICON           =
@@ -131,7 +131,6 @@ WARN_LOGFILE           =
 
 
 INPUT                  = "@CMAKE_CURRENT_SOURCE_DIR@/include/lmmc" \
-                         "@CMAKE_CURRENT_SOURCE_DIR@/src" \
                          "@CMAKE_CURRENT_SOURCE_DIR@/README.md"
 INPUT_ENCODING         = UTF-8
 INPUT_FILE_ENCODING    =
@@ -146,7 +145,8 @@ EXCLUDE_PATTERNS       = */build*/* \
                          */.git/* \
                          */.kiro/*
 EXCLUDE_SYMBOLS        =
-EXAMPLE_PATH           = "@CMAKE_CURRENT_SOURCE_DIR@/example"
+EXAMPLE_PATH           = "@CMAKE_CURRENT_SOURCE_DIR@/tests/decimal/package_consumer" \
+                         "@CMAKE_CURRENT_SOURCE_DIR@/tests/numeric/package_consumer"
 EXAMPLE_PATTERNS       = *.c
 EXAMPLE_RECURSIVE      = NO
 IMAGE_PATH             =

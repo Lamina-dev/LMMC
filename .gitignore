@@ -53,6 +53,13 @@ __pycache__/
 *.pyc
 *.py
 !/cmake/check_package.py
+!/cmake/build_decimal_reference.py
+!/cmake/fetch_dectest.py
+!/cmake/test_fetch_dectest.py
+!/tests/decimal/reference.py
+!/tests/decimal/verify.py
+!/tests/decimal/dectest.py
+!/tests/decimal/mpdec.py
 
 .kiro/
 

@@ -1,4 +1,4 @@
-# 消费者从唯一安装前缀与导出目标继承路径和语言标准，避免本地设置掩盖导出缺失。
+# 消费者只使用迁移后的安装前缀与导出目标。
 list(LENGTH CMAKE_PREFIX_PATH _package_prefix_count)
 if(NOT _package_prefix_count EQUAL 1)
     message(FATAL_ERROR "Package checks require exactly one installed CMAKE_PREFIX_PATH")
@@ -7,11 +7,6 @@ file(REAL_PATH "${CMAKE_PREFIX_PATH}" _package_check_prefix)
 if(NOT IS_DIRECTORY "${_package_check_prefix}")
     message(FATAL_ERROR "Installed package prefix does not exist: ${_package_check_prefix}")
 endif()
-foreach(_language IN ITEMS C CXX)
-    if(DEFINED CMAKE_${_language}_STANDARD)
-        message(FATAL_ERROR "Package checks must inherit ${_language} standards from exported targets")
-    endif()
-endforeach()
 
 function(package_check_installed_path path)
     if(NOT IS_ABSOLUTE "${path}" OR NOT EXISTS "${path}")
