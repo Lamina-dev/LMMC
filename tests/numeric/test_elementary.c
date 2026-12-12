@@ -1,0 +1,504 @@
+#include <lmmc/numeric.h>
+#include <lmmc/decimal_compare.h>
+#include <lmmc/decimal_inspect.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition) do { if (!(condition)) { \
+    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); return 0; \
+} } while (0)
+
+static lmmc_decimal_t *number(const char *text) {
+    uint32_t status = 0;
+    lmmc_decimal_t *value = lmmc_decimal_new(NULL, &status);
+    if (!value || !lmmc_decimal_set_text_exact_q(value, text, strlen(text), &status) || status) abort();
+    return value;
+}
+
+static int equal(const lmmc_decimal_t *value, const char *text) {
+    lmmc_decimal_t *expected = number(text);
+    uint32_t status = 0;
+    int order = 2;
+    const int ok = value && lmmc_decimal_order_q(&order, value, expected, &status);
+    const int sign = value && lmmc_decimal_sign(value) == lmmc_decimal_sign(expected);
+    lmmc_decimal_delete(expected);
+    return ok && sign && !status && !order;
+}
+
+static void release(lmmc_numeric_complex_result_t result) {
+    lmmc_decimal_delete(result.real);
+    lmmc_decimal_delete(result.imaginary);
+}
+
+static lmmc_numeric_complex_result_t evaluate(lmmc_numeric_function_t function,
+    lmmc_numeric_real_view_t x, lmmc_numeric_real_view_t y, int path,
+    const lmmc_numeric_context_t *context) {
+    if (path == 2) return lmmc_numeric_complex_q(function, x, y, context);
+    if (path == 1) return lmmc_numeric_real_principal_q(function, x, context);
+    {
+        lmmc_numeric_result_t real = lmmc_numeric_real_q(function, x, context);
+        lmmc_numeric_complex_result_t result = {real.code, real.status, real.value, NULL};
+        return result;
+    }
+}
+
+static lmmc_numeric_complex_result_t call(lmmc_numeric_function_t function,
+    const char *xn, const char *xd, const char *yn, const char *yd, int path,
+    const lmmc_numeric_context_t *context) {
+    lmmc_decimal_t *a = number(xn), *b = xd ? number(xd) : NULL;
+    lmmc_decimal_t *c = number(yn), *d = yd ? number(yd) : NULL;
+    lmmc_numeric_real_view_t x = {a, b}, y = {c, d};
+    lmmc_numeric_complex_result_t result = evaluate(function, x, y, path, context);
+    lmmc_decimal_delete(a); lmmc_decimal_delete(b);
+    lmmc_decimal_delete(c); lmmc_decimal_delete(d);
+    return result;
+}
+
+static int fixture(lmmc_numeric_function_t function, const char *xn, const char *xd,
+    const char *yn, const char *yd, int path, const char *re, const char *im,
+    int exact, const lmmc_numeric_context_t *context) {
+    lmmc_numeric_complex_result_t result = call(function, xn, xd, yn, yd, path, context);
+    if (result.code != LMMC_NUMERIC_OK || !equal(result.real, re) ||
+        (im ? !equal(result.imaginary, im) : result.imaginary != NULL)) {
+        fprintf(stderr, "function=%d path=%d precision=%lld round=%d code=%d expected=%s,%s\n",
+            (int)function, path, (long long)context->decimal.precision, context->decimal.round,
+            (int)result.code, re, im ? im : "(real)");
+        release(result);
+        return 0;
+    }
+    CHECK(exact ? result.status == 0 :
+        result.status == (LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED));
+    release(result);
+    return 1;
+}
+
+/* Independent fixtures: mpmath 1.3.0 at 360 decimal digits, exact mpf(1)/3
+ * and mpf(1)/4 inputs; Decimal rounds the 350-digit exports once to the
+ * requested significant precision/mode. No binary64 production result is
+ * used. https://mpmath.org/doc/1.3.0/functions/trigonometric.html
+ * https://mpmath.org/doc/1.3.0/functions/hyperbolic.html
+ * https://mpmath.org/doc/1.3.0/functions/powers.html */
+static const struct reference {
+    lmmc_numeric_function_t function;
+    const char *real[3];
+    const char *complex[3][2];
+    const char *rounded_real[9];
+    const char *rounded_complex[9][2];
+} references[] = {
+    {LMMC_NUMERIC_TAN,
+        {"0.346253549510575",
+         "0.3462535495105754910385435656097407745957039161898002179764440648985976574915475528159657870093972669",
+         "0.34625354951057549103854356560974077459570391618980021797644406489859765749154755281596578700939726690504955844629897840612769945533162709513364707040842458451810468313707148409100797388051819878270671"},
+        {{"0.323159408920189", "0.272323858762964"},
+         {"0.3231594089201892286414338255322315861320296761826171032432081438496741326228005206725789898055770003", "0.2723238587629638526275140365959470236362072332333025256052129211986134775732976919368921785604205290"},
+         {"0.32315940892018922864143382553223158613202967618261710324320814384967413262280052067257898980557700028428989158146674809381227283041181659886969296161071761834128041981230476316700883088007446470997524", "0.27232385876296385262751403659594702363620723323330252560521292119861347757329769193689217856042052902187834037054745345933351401617125654265297188096804900127071436502246618604059356170883271097396487"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.3", "0.3", "0.3", "0.3", "0.3"},
+        {{"0.4", "0.3"}, {"0.3", "0.2"}, {"0.4", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.2"}}},
+    {LMMC_NUMERIC_COT,
+        {"2.88805703627728",
+         "2.888057036277276859205300274354413128620396355662154575020603718124910469961543436918852977274848291",
+         "2.8880570362772768592053002743544131286203963556621545750206037181249104699615434369188529772748482911470251622121718981135513438821000778918498486586719929210703303702222898935172414280310041559181860"},
+        {{"1.80948132317107", "-1.52483549196972"},
+         {"1.809481323171069334412196532848958672475569548395721865364554896336485001594920635339065586156106434", "-1.524835491969715582459720688513184306357111762690566444134427519366809026884464586939910721268577754"},
+         {"1.8094813231710693344121965328489586724755695483957218653645548963364850015949206353390655861561064335079015944269910451223812582840090456150245551691301993372581945893214270343962071876315699551213469", "-1.5248354919697155824597206885131843063571117626905664441344275193668090268844645869399107212685777539944910658491253110948705612023084247254291678324849139635974840827736211941476658319216965924840929"}},
+        {"3", "2", "3", "2", "3", "3", "3", "2", "2"},
+        {{"2", "-2"}, {"1", "-1"}, {"2", "-1"}, {"1", "-2"}, {"2", "-2"}, {"2", "-2"}, {"2", "-2"}, {"1", "-1"}, {"1", "-1"}}},
+    {LMMC_NUMERIC_SEC,
+        {"1.05824927146144",
+         "1.058249271461441901459521777640631636569892752090768460169450519030258182931811295508053165134291480",
+         "1.0582492714614419014595217776406316365698927520907684601694505190302581829318112955080531651342914801681261944079785063076953403314134620868249742799514775954851632921609113523944438046132943629881001"},
+        {{"1.01869269573547", "0.0863891707490527"},
+         {"1.018692695735472704167496736522794840708298801316687556019837124410498418000997632153563824211228244", "0.08638917074905265267919074805338370340571915411991673518777622549658465167593809026987139105466057109"},
+         {"1.0186926957354727041674967365227948407082988013166875560198371244104984180009976321535638242112282442048639690584975402375444418168450365121961897029225490727697241467093875366224639381082100846389937", "0.086389170749052652679190748053383703405719154119916735187776225496584651675938090269871391054660571085992052308230249325898254773452394630281886310405771849307710192244333236000327542545689008436748335"}},
+        {"2", "1", "2", "1", "1", "1", "1", "1", "1"},
+        {{"2", "0.09"}, {"1", "0.08"}, {"2", "0.09"}, {"1", "0.08"}, {"1", "0.09"}, {"1", "0.09"}, {"1", "0.09"}, {"1", "0.08"}, {"1", "0.08"}}},
+    {LMMC_NUMERIC_CSC,
+        {"3.05628425457952",
+         "3.056284254579519320462516354924329229589790007347211260744636457373157908670075053246797958626684022",
+         "3.0562842545795193204625163549243292295897900073472112607446364573731579086700750532467979586266840215398407132031524736796635318703717069205493752205377120321660590080587557144030133738286010924667254"},
+        {{"1.97503468066411", "-1.39701918687311"},
+         {"1.975034680664114152661479309188204432494386831050155143694906136690799711715444253471899370371899537", "-1.397019186873108074861865966870179632352356749679222458222763808414870610766024983223751311410293059"},
+         {"1.9750346806641141526614793091882044324943868310501551436949061366907997117154442534718993703718995373285232054983540345696997598446788155560552968494828061292968154730838681113473520068001302316325174", "-1.3970191868731080748618659668701796323523567496792224582227638084148706107660249832237513114102930588107514337155064402172719275779152003376720490202947264031566994790706401932055609693599956302946484"}},
+        {"4", "3", "4", "3", "3", "3", "3", "3", "3"},
+        {{"2", "-2"}, {"1", "-1"}, {"2", "-1"}, {"1", "-2"}, {"2", "-1"}, {"2", "-1"}, {"2", "-1"}, {"1", "-1"}, {"1", "-1"}}},
+    {LMMC_NUMERIC_SINH,
+        {"0.339540557256150",
+         "0.3395405572561501391012606113386035850723972276889639127383232494522174692055247339304988641903276390",
+         "0.33954055725615013910126061133860358507239722768896391273832324945221746920552473393049886419032763898806654239511551610813291465241910292289028783581787998454587648291256952234092405436322780957815264"},
+        {{"0.328985063600038", "0.261276361358446"},
+         {"0.3289850636000382744357216508551722653104316344368334634222723198769116195164597232674822427617843200", "0.2612763613584462493638816395389136551779513395004874109974095276382191985000952783559990872659183962"},
+         {"0.32898506360003827443572165085517226531043163443683346342227231987691161951645972326748224276178432003503713830565351469527882102436950718517435517670773530876845337649733765892617577773590766437926459", "0.26127636135844624936388163953891365517795133950048741099740952763821919850009527835599908726591839619975258016267629568623202045332292473231611083344917231692831178554139361718662730894849185212561743"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.3", "0.3", "0.3", "0.3", "0.3"},
+        {{"0.4", "0.3"}, {"0.3", "0.2"}, {"0.4", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.2"}}},
+    {LMMC_NUMERIC_COSH,
+        {"1.05607186782994",
+         "1.056071867829939389526864708263983252525509287510443069879193456579521546440427113039289953105502585",
+         "1.0560718678299393895268647082639832525255092875104430698791934565795215464404271130392899531055025851471446420153033459879892086403587900164160615583538679079478697293601160811399977452237344513911632"},
+        {{"1.02324115095959", "0.0840036781926586"},
+         {"1.023241150959590554744923541653963406079384972995627044149136571176084914698972671109527102126750979", "0.08400367819265857886183445564591418232173873841566101192778856366275188569580793727006598124063454998"},
+         {"1.0232411509595905547449235416539634060793849729956270441491365711760849146989726711095271021267509787117378535794428542701078868024361793015656658914895192735085207218460346295184098866555936099163354", "0.084003678192658578861834455645914182321738738415661011927788563662751885695807937270065981240634549976808791004102369487153519924401989894020985776955613919574481040337470837512945993729139782590223150"}},
+        {"2", "1", "2", "1", "1", "1", "1", "1", "1"},
+        {{"2", "0.09"}, {"1", "0.08"}, {"2", "0.09"}, {"1", "0.08"}, {"1", "0.08"}, {"1", "0.08"}, {"1", "0.08"}, {"1", "0.08"}, {"1", "0.08"}}},
+    {LMMC_NUMERIC_TANH,
+        {"0.321512737531634",
+         "0.3215127375316343447194062224252064660052920025020835116798049956594596342357164782365933883369899256",
+         "0.32151273753163434471940622242520646600529200250208351167980499565945963423571647823659338833698992557464577976086020853843353158268253442425893925638774274912576470040031941046174772107064117294868730"},
+        {{"0.340182478129049", "0.227414409321486"},
+         {"0.3401824781290490557272015155379208966230395192922840641895176690259423212172777621525772291987601225", "0.2274144093214857299792296979167745142853514707735739329543099052278676251167999578242591147168507425"},
+         {"0.34018247812904905572720151553792089662303951929228406418951766902594232121727776215257722919876012251387547395628961872026641648458917871426742156748757836070480206159316873306720079709644298720432253", "0.22741440932148572997922969791677451428535147077357393295430990522786762511679995782425911471685074245056786048632885232391623036783092131497706617522773888699766744117653898090188528750833448226204333"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.3", "0.3", "0.3", "0.3", "0.3"},
+        {{"0.4", "0.3"}, {"0.3", "0.2"}, {"0.4", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}}},
+    {LMMC_NUMERIC_ASINH,
+        {"0.327450150237258",
+         "0.3274501502372584433225352599882581277005245289907674512756295154271765629493272141198247730632319555",
+         "0.32745015023725844332253525998825812770052452899076745127562951542717656294932721411982477306323195550165574101794703688171961260045957112360507281422200035204936987173206348850438178074902091197807955"},
+        {{"0.336667099719154", "0.238732780286312"},
+         {"0.3366670997191536130857055010980843959090559026651146659263708104400487488353106834202793070194938405", "0.2387327802863116947955361499674410445522834609899214335811651624621128610653882379922382358335214978"},
+         {"0.33666709971915361308570550109808439590905590266511466592637081044004874883531068342027930701949384048395708821068847607271623708287409241111827318595077193679809018506228682052460938405518237553457168", "0.23873278028631169479553614996744104455228346098992143358116516246211286106538823799223823583352149783068797222476880338934638857393713273692616291085432803845162650032661546779280836543626172225053904"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.3", "0.3", "0.3", "0.3", "0.3"},
+        {{"0.4", "0.3"}, {"0.3", "0.2"}, {"0.4", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}}},
+    {LMMC_NUMERIC_ACOSH,
+        {"1.31695789692482",
+         "1.316957896924816708625046347307968444026981971467516479768472256920460185416443976074219013450101784",
+         "1.3169578969248167086250463473079684440269819714675164797684722569204601854164439760742190134501017835564654365656049793198098168621063715327267633457099206769058311287762569581704704373368637119409557"},
+        {{"0.261113830927742", "1.24265505352934"},
+         {"0.2611138309277418023587178031038149289080594496668871839572715693959725578059782407572335540677394167", "1.242655053529335034603882925430636363528928513944198133915157015247062474942997867898276928980302529"},
+         {"0.26111383092774180235871780310381492890805944966688718395727156939597255780597824075723355406773941670440593666490992988475879160568944619110154057100598959011157786131918413095833788118200335763519059", "1.2426550535293350346038829254306363635289285139441981339151570152470624749429978678982769289803025293220420302335262200227847134803658241158154672882725462954996674095307914850611121126499577421532583"}},
+        {"2", "1", "2", "1", "1", "1", "1", "1", "1"},
+        {{"0.3", "2"}, {"0.2", "1"}, {"0.3", "2"}, {"0.2", "1"}, {"0.3", "1"}, {"0.3", "1"}, {"0.3", "1"}, {"0.2", "1"}, {"0.2", "1"}}},
+    {LMMC_NUMERIC_ATANH,
+        {"0.346573590279973",
+         "0.3465735902799726547086160607290882840377500671801276270603400047466968109848473578029316634982093438",
+         "0.34657359027997265470861606072908828403775006718012762706034000474669681098484735780293166349820934377100074051028534286684276011787906527851633537581753798096536378541418571759515351931194583673556168"},
+        {{"0.322317596209458", "0.272059310133133"},
+         {"0.3223175962094577699132799037041757097452065655770344150912696260825984114326375824721161249360604866", "0.2720593101331334926409730125775025721461210472957424865061641249427512749953214972427982346165692067"},
+         {"0.32231759620945776991327990370417570974520656557703441509126962608259841143263758247211612493606048659701217477535367604398502667557872370275465951442777428029769369290863773715869796728400096260123674", "0.27205931013313349264097301257750257214612104729574248650616412494275127499532149724279823461656920668199910077411973959049271814112231625490155801072275746635129893585344752693295328586029687238627075"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.3", "0.3", "0.3", "0.3", "0.3"},
+        {{"0.4", "0.3"}, {"0.3", "0.2"}, {"0.4", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.2"}, {"0.3", "0.2"}}},
+    {LMMC_NUMERIC_EXPM1,
+        {"0.395612425086090",
+         "0.3956124250860895286281253196025868375979065151994069826175167060317390156459518469697888172958302241",
+         "0.39561242508608952862812531960258683759790651519940698261751670603173901564595184696978881729583022413521118441041886209612212329277789293930634939417174789249374621227268560348092179958696226096931583"},
+        {{"0.352226214559629", "0.345280039551105"},
+         {"0.3522262145596288291806451925091356713898166074324605075714088910529965342154323943770093448885352987", "0.3452800395511048282257160951848278374996900779161484229251980913009710841959032156260650685065529462"},
+         {"0.35222621455962882918064519250913567138981660743246050757140889105299653421543239437700934488853529874677499188509636896538670782680568648674002106819725458227697409834337228844458566439150127429559997", "0.34528003955110482822571609518482783749969007791614842292519809130097108419590321562606506850655294617656137116677866517338554037772491462633709661040478623650279282587886445469957330267763163471584058"}},
+        {"0.4", "0.3", "0.4", "0.3", "0.4", "0.4", "0.4", "0.3", "0.3"},
+        {{"0.4", "0.4"}, {"0.3", "0.3"}, {"0.4", "0.4"}, {"0.3", "0.3"}, {"0.4", "0.3"}, {"0.4", "0.3"}, {"0.4", "0.3"}, {"0.3", "0.3"}, {"0.3", "0.3"}}},
+    {LMMC_NUMERIC_LOG1P,
+        {"0.287682072451781",
+         "0.2876820724517809274392190059938274315035097108977610565066656853492929507207804643381108991791052863",
+         "0.28768207245178092743921900599382743150350971089776105650666568534929295072078046433811089917910528629603293297518350572500303624558574129301253963250287451325829237247336150320124037840342238703850413"},
+        {{"0.304958263205111", "0.185347949995695"},
+         {"0.3049582632051107941429047562887438641442987270466077025043343281218102736675754134970545024829809564", "0.1853479499956947648860259612285446445152664387105691933719293831307993657695136657423320599637130403"},
+         {"0.30495826320511079414290475628874386414429872704660770250433432812181027366757541349705450248298095644906707064430397574929106295605443572013806640464400536944933212440510719523830735610324305749472206", "0.18534794999569476488602596122854464451526643871056919337192938313079936576951366574233205996371304029321413413864854978764019272149745925989557891302102148866917409402061244949265406953766608598462816"}},
+        {"0.3", "0.2", "0.3", "0.2", "0.3", "0.3", "0.3", "0.2", "0.2"},
+        {{"0.4", "0.2"}, {"0.3", "0.1"}, {"0.4", "0.2"}, {"0.3", "0.1"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.2"}, {"0.3", "0.1"}, {"0.3", "0.1"}}},
+};
+
+static int reference_values(void) {
+    static const int precisions[] = {15, 100, 200};
+    static const int modes[] = {LMMC_DECIMAL_ROUND_UP, LMMC_DECIMAL_ROUND_DOWN,
+        LMMC_DECIMAL_ROUND_CEILING, LMMC_DECIMAL_ROUND_FLOOR, LMMC_DECIMAL_ROUND_HALF_UP,
+        LMMC_DECIMAL_ROUND_HALF_DOWN, LMMC_DECIMAL_ROUND_HALF_EVEN, LMMC_DECIMAL_ROUND_05UP,
+        LMMC_DECIMAL_ROUND_TRUNC};
+    lmmc_numeric_context_t context;
+    size_t i, p, m;
+    for (i = 0; i != sizeof(references) / sizeof(references[0]); ++i) {
+        const struct reference *r = &references[i];
+        const char *n = r->function == LMMC_NUMERIC_ACOSH ? "2" : "1";
+        const char *d = r->function == LMMC_NUMERIC_ACOSH ? NULL : "3";
+        const char *zero = r->function == LMMC_NUMERIC_COT || r->function == LMMC_NUMERIC_CSC ? "-0" : "0";
+        for (p = 0; p != 3; ++p) {
+            CHECK(lmmc_numeric_context_init(&context, precisions[p]));
+            CHECK(fixture(r->function, n, d, "0", NULL, 0, r->real[p], NULL, 0, &context));
+            CHECK(fixture(r->function, n, d, "0", NULL, 1, r->real[p], zero, 0, &context));
+            CHECK(fixture(r->function, "1", "3", "1", "4", 2,
+                r->complex[p][0], r->complex[p][1], 0, &context));
+        }
+        CHECK(lmmc_numeric_context_init(&context, 1));
+        for (m = 0; m != sizeof(modes) / sizeof(modes[0]); ++m) {
+            context.decimal.round = modes[m];
+            CHECK(fixture(r->function, n, d, "0", NULL, 0, r->rounded_real[m], NULL, 0, &context));
+            CHECK(fixture(r->function, "1", "3", "1", "4", 2,
+                r->rounded_complex[m][0], r->rounded_complex[m][1], 0, &context));
+        }
+    }
+    return 1;
+}
+
+static int endpoints(void) {
+    static const int precisions[] = {15, 100, 200};
+    static const struct {
+        lmmc_numeric_function_t function;
+        const char *input;
+        const char *expected[3];
+    } cases[] = {
+        {LMMC_NUMERIC_ACOSH, "1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+            {"1.41421356237310E-50",
+             "1.414213562373095048801688724209698078569671875376948073176679737990732478462107038850387534327641573E-50",
+             "1.4142135623730950488016887242096980785696718753769480731766797379907324784621070388503875343276415727232287332111365049515774300207699198912301892022920352216075581826714016055715746267479233293302250E-50"}},
+        {LMMC_NUMERIC_ATANH, "0.9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+            {"115.475828239982",
+             "115.4758282399822568556081887949472986640928244986187764287267350531253272948524713696027919179781243",
+             "115.47582823998225685560818879494729866409282449861877642872673505312532729485247136960279191797812426084438994262459777453731903337201940311183070383075662245511072420169191975978514826062360576315524"}},
+        {LMMC_NUMERIC_LOG1P, "-0.9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+            {"-230.258509299405",
+             "-230.2585092994045684017991454684364207601101488628772976033327900967572609677352480235997205089598298",
+             "-230.25850929940456840179914546843642076011014886287729760333279009675726096773524802359972050895982983419677840422862486334095254650828067566662873690987816894829072083255546808437998948262331985283935"}},
+        {LMMC_NUMERIC_EXPM1, "1e-100",
+            {"1.00000000000000E-100",
+             "1.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100",
+             "1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100"}},
+        {LMMC_NUMERIC_EXPM1, "-1e-100",
+            {"-1.00000000000000E-100",
+             "-1.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100",
+             "-9.9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999995000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-101"}},
+        {LMMC_NUMERIC_LOG1P, "1e-100",
+            {"1.00000000000000E-100",
+             "1.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100",
+             "9.9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999995000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-101"}},
+        {LMMC_NUMERIC_LOG1P, "-1e-100",
+            {"-1.00000000000000E-100",
+             "-1.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100",
+             "-1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000E-100"}},
+    };
+    lmmc_numeric_context_t context;
+    size_t i, p;
+    for (p = 0; p != 3; ++p) {
+        CHECK(lmmc_numeric_context_init(&context, precisions[p]));
+        for (i = 0; i != sizeof(cases) / sizeof(cases[0]); ++i)
+            CHECK(fixture(cases[i].function, cases[i].input, NULL, "0", NULL, 0,
+                cases[i].expected[p], NULL, 0, &context));
+    }
+    return 1;
+}
+
+static int identities_and_cuts(void) {
+    static const lmmc_numeric_function_t odd[] = {LMMC_NUMERIC_TAN, LMMC_NUMERIC_SINH,
+        LMMC_NUMERIC_TANH, LMMC_NUMERIC_ASINH, LMMC_NUMERIC_ATANH, LMMC_NUMERIC_EXPM1, LMMC_NUMERIC_LOG1P};
+    lmmc_numeric_context_t context;
+    size_t i;
+    CHECK(lmmc_numeric_context_init(&context, 1));
+    for (i = 0; i != sizeof(odd) / sizeof(odd[0]); ++i) {
+        CHECK(fixture(odd[i], "-0", "3", "0", NULL, 0, "-0", NULL, 1, &context));
+        CHECK(fixture(odd[i], "-0", "3", "0", NULL, 1, "-0", "0", 1, &context));
+        CHECK(fixture(odd[i], "-0", "3", "-0", "7", 2, "-0", "-0", 1, &context));
+    }
+    CHECK(fixture(LMMC_NUMERIC_SEC, "-0", NULL, "0", NULL, 1, "1", "-0", 1, &context));
+    CHECK(fixture(LMMC_NUMERIC_COSH, "-0", NULL, "0", NULL, 1, "1", "-0", 1, &context));
+    CHECK(fixture(LMMC_NUMERIC_SEC, "-0", NULL, "-0", NULL, 2, "1", "0", 1, &context));
+    CHECK(fixture(LMMC_NUMERIC_COSH, "-0", NULL, "-0", NULL, 2, "1", "0", 1, &context));
+    CHECK(fixture(LMMC_NUMERIC_ACOSH, "1", NULL, "0", NULL, 0, "0", NULL, 1, &context));
+    CHECK(fixture(LMMC_NUMERIC_ACOSH, "1", NULL, "-0", NULL, 2, "0", "-0", 1, &context));
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    CHECK(fixture(LMMC_NUMERIC_ACOSH, "-2", NULL, "0", NULL, 1, "1.31695789692482", "3.14159265358979", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ACOSH, "-2", NULL, "-0", NULL, 2, "1.31695789692482", "-3.14159265358979", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ASINH, "0", NULL, "2", NULL, 2, "1.31695789692482", "1.57079632679490", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ASINH, "-0", NULL, "2", NULL, 2, "-1.31695789692482", "1.57079632679490", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ASINH, "0", NULL, "-2", NULL, 2, "1.31695789692482", "-1.57079632679490", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ATANH, "2", NULL, "0", NULL, 1, "0.549306144334055", "1.57079632679490", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ATANH, "-2", NULL, "-0", NULL, 2, "-0.549306144334055", "-1.57079632679490", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-2", NULL, "0", NULL, 1, "0", "3.14159265358979", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-2", NULL, "-0", NULL, 2, "0", "-3.14159265358979", 0, &context));
+    /* (1-2/5)^2+(4/5)^2=1; (1-8/13)^2+(12/13)^2=1. */
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-2", "5", "4", "5", 2, "0", "0.927295218001612", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-8", "13", "-12", "13", 2, "0", "-1.17600520709514", 0, &context));
+    return 1;
+}
+
+static int small_and_large(void) {
+    lmmc_numeric_context_t context;
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    context.max_coefficient_bits = 256;
+    context.decimal.round = LMMC_DECIMAL_ROUND_FLOOR;
+    /* Strict Taylor remainder signs decide these distant decimal boundaries;
+     * the omitted correction is not rounded to zero before the final result. */
+    CHECK(fixture(LMMC_NUMERIC_TAN, "1e-1000000", NULL, "0", NULL, 0, "1e-1000000", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COT, "1e-1000000", NULL, "0", NULL, 0, "9.99999999999999e999999", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_SEC, "1e-1000000", NULL, "0", NULL, 0, "1", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_CSC, "1e-1000000", NULL, "0", NULL, 0, "1e1000000", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_SINH, "1e-1000000", NULL, "0", NULL, 0, "1e-1000000", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COSH, "1e-1000000", NULL, "0", NULL, 0, "1", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_TANH, "1e-1000000", NULL, "0", NULL, 0, "9.99999999999999e-1000001", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ASINH, "1e-1000000", NULL, "0", NULL, 0, "9.99999999999999e-1000001", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ATANH, "1e-1000000", NULL, "0", NULL, 0, "1e-1000000", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "1e-1000000", NULL, "0", NULL, 0, "1e-1000000", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "1e-1000000", NULL, "0", NULL, 0, "9.99999999999999e-1000001", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_TAN, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "9.99999999999999e-1000001", "1e-1000000", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COT, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "4.99999999999999e999999", "-5.00000000000001e999999", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_CSC, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "5e999999", "-5e999999", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_SEC, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "0.999999999999999", "9.99999999999999e-2000001", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "9.99999999999999e-1000001", "1e-1000000", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "1e-1000000", NULL, "1e-1000000", NULL, 2,
+        "9.99999999999999e-1000001", "9.99999999999999e-1000001", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_TANH, "1e1000000", NULL, "0", NULL, 0, "0.999999999999999", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "-1e1000000", NULL, "0", NULL, 0, "-1", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_TAN, "0", NULL, "1e1000000", NULL, 2, "0", "0.999999999999999", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COT, "0", NULL, "1e1000000", NULL, 2, "0", "-1.00000000000001", 0, &context));
+    /* Exact quadratic cancellations, with the first surviving Taylor term
+     * used as a rational reference and its strict remainder direction. */
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "0.5e-2000000", NULL, "1e-1000000", NULL, 2,
+        "-8.33333333333334e-4000002", "1e-1000000", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "1e-2000000", "6", "1e-1000000", NULL, 2,
+        "-3.33333333333334e-2000001", "9.99999999999999e-1000001", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-0.5e-2000000", NULL, "1e-1000000", NULL, 2,
+        "1.24999999999999e-4000001", "1e-1000000", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "-1e-2000000", "3", "1e-1000000", NULL, 2,
+        "1.66666666666666e-2000001", "9.99999999999999e-1000001", 0, &context));
+    /* For tan/cot, cos(2/3)>0 fixes the side of the unit imaginary
+     * limit. The other components were exported at 1200 mpmath digits. */
+    CHECK(fixture(LMMC_NUMERIC_TAN, "1", "3", "1000", NULL, 2,
+        "3.18650396073019e-869", "0.999999999999999", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COT, "1", "3", "1000", NULL, 2,
+        "3.18650396073019e-869", "-1.00000000000001", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_SEC, "1", "3", "1000", NULL, 2,
+        "9.59312523889491e-435", "3.32165366486685e-435", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_CSC, "1", "3", "1000", NULL, 2,
+        "3.32165366486685e-435", "-9.59312523889492e-435", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_SINH, "1000", NULL, "0", NULL, 0, "9.85035557008523e433", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_COSH, "1000", NULL, "0", NULL, 0, "9.85035557008523e433", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ASINH, "1e1000000", NULL, "0", NULL, 0, "2302585.78614122", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ACOSH, "1e1000000", NULL, "0", NULL, 0, "2302585.78614122", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LOG1P, "1e1000000", NULL, "0", NULL, 0, "2302585.09299404", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ATANH, "1e1000000", NULL, "0", NULL, 1,
+        "1e-1000000", "1.57079632679489", 0, &context));
+    context.decimal.round = LMMC_DECIMAL_ROUND_CEILING;
+    CHECK(fixture(LMMC_NUMERIC_TANH, "1e1000000", NULL, "0", NULL, 0, "1", NULL, 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "-1e1000000", NULL, "0", NULL, 0, "-0.999999999999999", NULL, 0, &context));
+    return 1;
+}
+
+static int failures(void) {
+    static const struct {
+        lmmc_numeric_function_t function;
+        const char *input;
+        int path;
+    } cases[] = {
+        {LMMC_NUMERIC_COT, "0", 0}, {LMMC_NUMERIC_CSC, "-0", 2},
+        {LMMC_NUMERIC_ATANH, "1", 0}, {LMMC_NUMERIC_ATANH, "-1", 1},
+        {LMMC_NUMERIC_ATANH, "1", 2}, {LMMC_NUMERIC_LOG1P, "-1", 0},
+        {LMMC_NUMERIC_LOG1P, "-1", 1}, {LMMC_NUMERIC_LOG1P, "-1", 2},
+        {LMMC_NUMERIC_ACOSH, "0", 0}, {LMMC_NUMERIC_ATANH, "2", 0},
+        {LMMC_NUMERIC_LOG1P, "-2", 0}, {LMMC_NUMERIC_EXPM1, "Infinity", 2}
+    };
+    lmmc_numeric_context_t context;
+    lmmc_numeric_complex_result_t result;
+    size_t i;
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    for (i = 0; i != sizeof(cases) / sizeof(cases[0]); ++i) {
+        result = call(cases[i].function, cases[i].input, NULL, "0", NULL, cases[i].path, &context);
+        CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.real && !result.imaginary);
+    }
+    context.max_coefficient_bits = 2;
+    result = call(LMMC_NUMERIC_EXPM1, "1", "3", "0", NULL, 0, &context);
+    CHECK(result.code == LMMC_NUMERIC_RESOURCE_LIMIT && !result.real && !result.imaginary);
+    CHECK(lmmc_numeric_context_init(&context, 3));
+    CHECK(lmmc_decimal_context_set_emin(&context.decimal, -2));
+    CHECK(lmmc_decimal_context_set_emax(&context.decimal, 2));
+    result = call(LMMC_NUMERIC_SINH, "1000", NULL, "0", NULL, 1, &context);
+    CHECK(result.code == LMMC_NUMERIC_RANGE && (result.status & LMMC_DECIMAL_OVERFLOW));
+    CHECK(!result.real && !result.imaginary);
+    result = call(LMMC_NUMERIC_LOG1P, "1e-10", NULL, "0", NULL, 1, &context);
+    CHECK(result.code == LMMC_NUMERIC_RANGE && (result.status & LMMC_DECIMAL_UNDERFLOW));
+    CHECK(!result.real && !result.imaginary);
+    result = call(LMMC_NUMERIC_SEC, "0", NULL, "1000", NULL, 2, &context);
+    CHECK(result.code == LMMC_NUMERIC_RANGE && (result.status & LMMC_DECIMAL_UNDERFLOW));
+    CHECK(!result.real && !result.imaginary);
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    CHECK(fixture(LMMC_NUMERIC_EXPM1, "1", "3", "0", NULL, 0,
+        references[10].real[0], NULL, 0, &context));
+    return 1;
+}
+
+typedef struct heap { size_t calls, fail_at, live; } heap;
+static void *allocate(void *user, size_t bytes) {
+    heap *state = (heap *)user;
+    void *value;
+    if (++state->calls == state->fail_at) return NULL;
+    value = malloc(bytes);
+    if (value) ++state->live;
+    return value;
+}
+static void deallocate(void *user, void *value) {
+    heap *state = (heap *)user;
+    if (value) {
+        if (!state->live) abort();
+        --state->live;
+        free(value);
+    }
+}
+typedef struct work { size_t calls, stop_at, steps; } work;
+static int charge(void *user, size_t steps) {
+    work *state = (work *)user;
+    state->steps += steps;
+    return ++state->calls != state->stop_at;
+}
+
+static int fault_case(const struct reference *r, int path) {
+    lmmc_numeric_context_t context, before;
+    lmmc_decimal_t *a = number("1"), *b = number("3"), *c = number("1"), *d = number("4");
+    lmmc_numeric_real_view_t x = {a, b}, y = {c, d};
+    const uint64_t hashes[] = {lmmc_decimal_hash_representation(a), lmmc_decimal_hash_representation(b),
+        lmmc_decimal_hash_representation(c), lmmc_decimal_hash_representation(d)};
+    lmmc_numeric_complex_result_t result;
+    heap state = {0, 0, 0};
+    work accounting = {0, 0, 0};
+    size_t allocations, steps, i;
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    context.allocator.user = &state;
+    context.allocator.allocate = allocate;
+    context.allocator.deallocate = deallocate;
+    context.work_user = &accounting;
+    context.charge = charge;
+    memcpy(&before, &context, sizeof(context));
+    result = evaluate(r->function, x, y, path, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK);
+    CHECK(equal(result.real, path == 2 ? r->complex[0][0] : r->real[0]));
+    if (path == 2) CHECK(equal(result.imaginary, r->complex[0][1]));
+    allocations = state.calls;
+    steps = accounting.calls;
+    release(result);
+    CHECK(state.live == 0 && allocations != 0 && steps != 0);
+    /* Sample actual checkpoints, including both component publications. */
+    for (i = 1; i <= allocations; i += allocations - i <= 8 ? 1 : (allocations - i - 8) / 7 + 1) {
+        state.calls = 0;
+        state.fail_at = i;
+        result = evaluate(r->function, x, y, path, &context);
+        CHECK(result.code == LMMC_NUMERIC_ALLOCATION_FAILURE && (result.status & LMMC_DECIMAL_MALLOC_ERROR));
+        CHECK(!result.real && !result.imaginary && state.live == 0);
+    }
+    state.fail_at = 0;
+    for (i = 1; i <= steps; i += steps - i <= 8 ? 1 : (steps - i - 8) / 7 + 1) {
+        accounting.calls = 0;
+        accounting.stop_at = i;
+        result = evaluate(r->function, x, y, path, &context);
+        CHECK(result.code == LMMC_NUMERIC_INTERRUPTED && !result.real && !result.imaginary && state.live == 0);
+    }
+    accounting.stop_at = 0;
+    result = evaluate(r->function, x, y, path, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK);
+    CHECK(equal(result.real, path == 2 ? r->complex[0][0] : r->real[0]));
+    if (path == 2) CHECK(equal(result.imaginary, r->complex[0][1]));
+    release(result);
+    CHECK(state.live == 0 && memcmp(&before, &context, sizeof(context)) == 0);
+    CHECK(lmmc_decimal_hash_representation(a) == hashes[0] && lmmc_decimal_hash_representation(b) == hashes[1]);
+    CHECK(lmmc_decimal_hash_representation(c) == hashes[2] && lmmc_decimal_hash_representation(d) == hashes[3]);
+    lmmc_decimal_delete(a); lmmc_decimal_delete(b);
+    lmmc_decimal_delete(c); lmmc_decimal_delete(d);
+    return 1;
+}
+
+int main(void) {
+    size_t i;
+    if (!reference_values() || !endpoints() || !identities_and_cuts() || !small_and_large() || !failures()) return 1;
+    for (i = 0; i != sizeof(references) / sizeof(references[0]); ++i)
+        if (!fault_case(&references[i], 2)) return 1;
+    return fault_case(&references[10], 0) && fault_case(&references[11], 1) ? 0 : 1;
+}
