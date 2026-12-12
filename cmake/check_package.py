@@ -155,11 +155,15 @@ def check_symbols(library, manifest, cache, *, kernel=False, shared=True):
     system = platform.system()
     if shared and system == "Windows":
         dump = run([cache["CMAKE_OBJDUMP"], "-p", library], capture=True)
-        marker = "[Ordinal/Name Pointer] Table"
-        if marker not in dump:
+        if "[Ordinal/Name Pointer] Table" in dump:
+            marker = "[Ordinal/Name Pointer] Table"
+            pattern = r"^\s*\[\s*\d+\]\s+(?:\+base\[\s*\d+\]\s+[0-9a-fA-F]+\s+)?(\S+)\s*$"
+        elif "Export Table:" in dump:
+            marker = "Export Table:"
+            pattern = r"^\s*\d+\s+0x[0-9a-fA-F]+\s+(\S+)\s*$"
+        else:
             raise ValueError("Missing PE export table: " + str(library))
         table = dump.split(marker, 1)[1].split("\n\n", 1)[0]
-        pattern = r"^\s*\[\s*\d+\]\s+(?:\+base\[\s*\d+\]\s+[0-9a-fA-F]+\s+)?(\S+)\s*$"
         names = {m[1] for line in table.splitlines() if (m := re.match(pattern, line))}
     else:
         flags = ["-g", "-U", "-P"] if system == "Darwin" else ["-g", "--defined-only", "-P"]
