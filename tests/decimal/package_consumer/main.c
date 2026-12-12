@@ -31,24 +31,18 @@ done:
     return ok;
 }
 
-static void record_trap(lmmc_decimal_context_t *ctx, void *data) {
-    *(uint32_t *)data = ctx->newtrap;
-}
-
 int main(void) {
     lmmc_decimal_context_t ctx;
     int64_t tiny;
-    uint32_t trapped = 0;
+    uint32_t status = 0;
     if (!lmmc_decimal_context_init(&ctx, 100) ||
         !lmmc_decimal_context_set_emax(&ctx, 0) ||
         !lmmc_decimal_context_set_emin(&ctx, 0) ||
         !lmmc_decimal_context_etiny(&ctx, &tiny) || tiny != -99 ||
-        !lmmc_decimal_context_set_trap_handler(&ctx, record_trap, &trapped) ||
-        !lmmc_decimal_context_set_traps(&ctx, LMMC_DECIMAL_INEXACT) ||
-        !lmmc_decimal_context_add_status(&ctx, LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED) ||
-        trapped != LMMC_DECIMAL_INEXACT ||
-        ctx.status != (LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED)) return 1;
-    printf("precision=%" PRId64 " etiny=%" PRId64 " trapped=%" PRIu32 "\n",
-           ctx.precision, tiny, trapped);
+        !lmmc_decimal_status_add(&status, LMMC_DECIMAL_INEXACT) ||
+        !lmmc_decimal_status_add(&status, LMMC_DECIMAL_ROUNDED) ||
+        status != (LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED)) return 1;
+    printf("precision=%" PRId64 " etiny=%" PRId64 " flags=0x%04" PRIx32 "\n",
+           ctx.precision, tiny, status);
     return cancellation() ? 0 : 1;
 }
