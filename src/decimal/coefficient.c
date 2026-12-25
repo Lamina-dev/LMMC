@@ -1,7 +1,8 @@
 #include "decimal_internal.h"
 #include <lmmp/lmmpn.h>
+#include <lmmp/numth.h>
 
-static const uint64_t powers10[] = {
+const uint64_t dec_powers10[20] = {
     UINT64_C(1), UINT64_C(10), UINT64_C(100), UINT64_C(1000),
     UINT64_C(10000), UINT64_C(100000), UINT64_C(1000000),
     UINT64_C(10000000), UINT64_C(100000000), UINT64_C(1000000000),
@@ -12,50 +13,82 @@ static const uint64_t powers10[] = {
     UINT64_C(1000000000000000000), UINT64_C(10000000000000000000)
 };
 
+unsigned dec_word_digits(uint64_t value) {
+    unsigned upper = (unsigned)lmmp_to_decimal_len_(&value, 1);
+    return upper - (upper > 1 && value < dec_powers10[upper - 1]);
+}
+
 int dec_nat_pow_u32(dec_nat *out, uint32_t value, uint64_t power,
                     const dec_allocator *alloc) {
-    dec_nat base, result;
-    uint64_t packed, tail, chunks;
-    unsigned width, chunk, rem;
-    int ok = 0;
-    if (!power || value == 1) return dec_nat_set_u64(out, 1);
-    if (!value) return dec_nat_set_u64(out, 0);
-    if (power == 1) return dec_nat_set_u64(out, value);
-    width = (unsigned)lmmp_limb_bits_(value) - 1;
-    if (width * (power / 64) + width * (power % 64) / 64 >=
-        SIZE_MAX / sizeof(mp_limb_t)) return 0;
-    if (value == 10) {
-        if (power <= 19) return dec_nat_set_u64(out, powers10[power]);
-        chunk = 19;
-        packed = powers10[chunk];
-        tail = powers10[power % chunk];
-    } else {
-        packed = value;
-        chunk = 1;
-        while (chunk < power && packed <= UINT64_MAX / value) {
-            packed *= value;
-            ++chunk;
-        }
-        if (chunk == power) return dec_nat_set_u64(out, packed);
-        tail = 1;
-        rem = (unsigned)(power % chunk);
-        while (rem--) tail *= value;
-    }
-    chunks = power / chunk;
+    dec_nat base;
     dec_nat_init(&base);
-    dec_nat_init(&result);
-    dec_nat_set_u64(&base, packed);
-    dec_nat_set_u64(&result, tail);
-    while (chunks) {
-        if ((chunks & 1) && !dec_nat_mul(&result, &result, &base, alloc)) goto done;
-        chunks >>= 1;
-        if (chunks && !dec_nat_square(&base, &base, alloc)) goto done;
+    dec_nat_set_u64(&base, value);
+    return dec_nat_pow(out, &base, power, NULL, NULL, alloc);
+}
+
+int dec_nat_pow(dec_nat *out, const dec_nat *base, uint64_t power,
+                int (*charge)(void *, size_t), void *user, const dec_allocator *alloc) {
+    dec_nat result[2];
+    uint64_t head = power;
+    unsigned shift = 0, i = 0;
+    int ok = 0;
+    if (!power) return dec_nat_set_u64(out, 1);
+    if (!base->len) return dec_nat_set_u64(out, 0);
+    if (power == 1) return dec_nat_copy(out, base, alloc);
+    if (base->len == 1) {
+        mp_limb_t value = base->limbs[0];
+        unsigned width = (unsigned)lmmp_limb_bits_(value) - 1;
+        if (!width) return dec_nat_set_u64(out, 1);
+        if (power > UINT64_MAX / width) return 0;
+        if (!(value & (value - 1))) {
+            uint64_t bits = power * width;
+            mp_size_t count = bits / LIMB_BITS + 1;
+            if (count > SIZE_MAX) return 0;
+            if (charge && !charge(user, (size_t)count)) return -1;
+            if (!dec_nat_reserve(out, (size_t)count, alloc)) return 0;
+            out->len = (size_t)lmmp_pow_1_(out->limbs, count, 2, bits);
+            return 1;
+        }
+        if (value == 10 && power <= 19) return dec_nat_set_u64(out, dec_powers10[power]);
     }
-    dec_nat_move(out, &result, alloc);
+    /* lmmp_pow_ uses no private scratch for a one-limb base and exponent
+     * <= 16. Continue the prefix with allocator-owned squares and products. */
+    while (head > (base->len == 1 ? 16u : 1u)) {
+        head >>= 1;
+        ++shift;
+    }
+    dec_nat_init(&result[0]);
+    dec_nat_init(&result[1]);
+    if (base->len == 1) {
+        mp_limb_t seed[19];
+        if (charge && !charge(user, (size_t)head - 1)) goto interrupted;
+        mp_size_t count = lmmp_pow_1_size_(base->limbs[0], head);
+        count = lmmp_pow_(seed, count, base->limbs, 1, head);
+        if (!dec_nat_reserve(&result[0], (size_t)count, alloc)) goto done;
+        lmmp_copy(result[0].limbs, seed, count);
+        result[0].len = (size_t)count;
+    }
+    while (shift) {
+        const dec_nat *x = result[i].len ? &result[i] : base;
+        if (charge && !charge(user, dec_product_work(x->len, x->len))) goto interrupted;
+        if (!dec_nat_square(&result[1 - i], x, alloc)) goto done;
+        i = 1 - i;
+        if ((power >> --shift) & 1) {
+            if (charge && !charge(user, dec_product_work(result[i].len, base->len))) goto interrupted;
+            if (base->len > 1) {
+                if (!dec_nat_mul(&result[1 - i], &result[i], base, alloc)) goto done;
+                i = 1 - i;
+            } else if (!dec_nat_mul(&result[i], &result[i], base, alloc)) goto done;
+        }
+    }
+    dec_nat_move(out, &result[i], alloc);
     ok = 1;
+    goto done;
+interrupted:
+    ok = -1;
 done:
-    dec_nat_free(&base, alloc);
-    dec_nat_free(&result, alloc);
+    dec_nat_free(&result[0], alloc);
+    dec_nat_free(&result[1], alloc);
     return ok;
 }
 
@@ -70,10 +103,7 @@ int dec_nat_decimal_digits(const dec_nat *a, size_t *digits, const dec_allocator
     dec_nat threshold, ten;
     int ok = 0;
     if (a->len <= 1) {
-        top = a->len ? a->limbs[0] : 0;
-        d = 1;
-        while (d < sizeof(powers10) / sizeof(*powers10) && top >= powers10[d]) ++d;
-        *digits = d;
+        *digits = dec_word_digits(a->len ? a->limbs[0] : 0);
         return 1;
     }
     top = a->limbs[a->len - 1];
@@ -122,9 +152,7 @@ int dec_nat_mul_pow10(dec_nat *out, const dec_nat *a, uint64_t power,
     if (3 * (power / 64) + 3 * (power % 64) / 64 >
         SIZE_MAX / sizeof(mp_limb_t) - a->len) return 0;
     dec_nat_init(&factor);
-    if (power < sizeof(powers10) / sizeof(*powers10))
-        dec_nat_set_u64(&factor, powers10[power]);
-    else if (!dec_nat_pow_u32(&factor, 10, power, alloc)) return 0;
+    if (!dec_nat_pow_u32(&factor, 10, power, alloc)) return 0;
     ok = dec_nat_mul(out, a, &factor, alloc);
     dec_nat_free(&factor, alloc);
     return ok;
@@ -148,7 +176,7 @@ int dec_nat_div_pow10(dec_nat *out, const dec_nat *a, uint64_t power,
         *half_comparison = -1;
         return 1;
     }
-    if (power >= sizeof(powers10) / sizeof(*powers10)) {
+    if (power >= sizeof(dec_powers10) / sizeof(*dec_powers10)) {
         if (!dec_nat_decimal_digits(a, &digits, alloc)) return 0;
         if (power > digits) {
             dec_nat_set_u64(out, 0);
@@ -160,9 +188,7 @@ int dec_nat_div_pow10(dec_nat *out, const dec_nat *a, uint64_t power,
     dec_nat_init(&divisor);
     dec_nat_init(&quotient);
     dec_nat_init(&remainder);
-    if (power < sizeof(powers10) / sizeof(*powers10))
-        dec_nat_set_u64(&divisor, powers10[power]);
-    else if (!dec_nat_pow_u32(&divisor, 10, power, alloc)) goto done;
+    if (!dec_nat_pow_u32(&divisor, 10, power, alloc)) goto done;
     if (!dec_nat_divmod(&quotient, &remainder, a, &divisor, alloc)) goto done;
     nonzero = remainder.len != 0;
     if (divisor.len == 1) {
@@ -239,13 +265,12 @@ int dec_nat_trailing_zeros(const dec_nat *a, size_t *zeros,
         *zeros = 0;
         return 1;
     }
-    remainder = lmmp_mod_1_(a->limbs, (mp_size_t)a->len, powers10[19]);
+    remainder = lmmp_mod_1_(a->limbs, (mp_size_t)a->len, dec_powers10[19]);
     if (!remainder) {
         dec_nat_init(&tmp);
         if (!dec_nat_copy(&tmp, a, alloc)) return 0;
         do {
-            remainder = lmmp_div_1_(tmp.limbs, tmp.limbs, (mp_size_t)tmp.len, powers10[19]);
-            while (tmp.len && !tmp.limbs[tmp.len - 1]) --tmp.len;
+            remainder = dec_nat_div_word(&tmp, dec_powers10[19]);
             if (remainder) break;
             if (count > SIZE_MAX - 19) {
                 dec_nat_free(&tmp, alloc);

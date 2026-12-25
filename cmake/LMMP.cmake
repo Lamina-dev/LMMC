@@ -51,6 +51,11 @@ if(LMMP_ASM_ENABLED)
     enable_language(ASM)
 endif()
 
+function(lmmp_catalog_target target type module profile source default_state)
+    set_property(GLOBAL APPEND PROPERTY LMMP_TARGET_CATALOG
+        "${target}|${type}|${module}|${profile}|${source}|${default_state}|$<TARGET_FILE:${target}>")
+endfunction()
+
 function(lmmp_target_setup target group)
     set_target_properties(${target} PROPERTIES
         C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
@@ -60,12 +65,9 @@ function(lmmp_target_setup target group)
         $<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic;-Wshadow;-Wformat-security;-Wnull-dereference;-Wundef;-Wmissing-prototypes;-Wimplicit-fallthrough>
         $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
     target_compile_definitions(${target} PRIVATE "$<$<CONFIG:Debug>:DEBUG>"
-        LMMP_DEBUG_STACK_OVERFLOW_CHECK=$<BOOL:${LMMP_DEBUG_STACK_OVERFLOW_CHECK}>
         LMMP_DEBUG_ASSERT_CHECK=$<BOOL:${LMMP_DEBUG_ASSERT_CHECK}>
         LMMP_DEBUG_PARAM_ASSERT_CHECK=$<BOOL:${LMMP_DEBUG_PARAM_ASSERT_CHECK}>
-        LMMP_DEBUG_MEMORY_CHECK=$<BOOL:${LMMP_DEBUG_MEMORY_CHECK}>
-        LMMP_DEBUG_MEMORY_LEAK=$<BOOL:${LMMP_DEBUG_MEMORY_LEAK}>
-        LMMP_MEMORY_MORE_ALLOC_TIMES=${LMMP_MEMORY_MORE_ALLOC_TIMES})
+        LMMP_DEBUG_MEMORY_CHECK=$<BOOL:${LMMP_DEBUG_MEMORY_CHECK}>)
     if(LMMP_TARGET_SYSTEM STREQUAL "WIN")
         target_compile_definitions(${target} PRIVATE LMMP_WINDOWS)
     elseif(LMMP_TARGET_SYSTEM STREQUAL "MAC")

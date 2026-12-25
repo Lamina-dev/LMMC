@@ -4,6 +4,7 @@ import argparse
 import ctypes as C
 import decimal as D
 import json
+import math
 import os
 import random
 import struct
@@ -60,6 +61,18 @@ class Library:
         self.bind("export_binary64_q", C.c_int, C.c_void_p, C.POINTER(C.c_double), C.POINTER(C.c_uint32))
         self.bind("sum_products_q", C.c_int, *([C.c_void_p] * 5), C.c_int,
                   C.POINTER(Context), C.POINTER(C.c_uint32))
+        self.bind("gcd_q", C.c_int, *([C.c_void_p] * 3), C.POINTER(Context),
+                  C.c_void_p, C.c_void_p, C.POINTER(C.c_uint32))
+        self.bind("coefficient_bits_q", C.c_int, C.POINTER(C.c_size_t),
+                  C.c_void_p, C.POINTER(C.c_uint32))
+        self.bind("coefficient_ctz_q", C.c_int, C.POINTER(C.c_size_t),
+                  C.c_void_p, C.POINTER(C.c_uint32))
+        self.bind("isqrt_q", C.c_int, C.c_void_p, C.POINTER(C.c_int),
+                  C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_uint32))
+        self.bind("shift_bits_q", C.c_int, C.c_void_p, C.c_void_p,
+                  C.c_size_t, C.c_int, C.POINTER(C.c_uint32))
+        self.bind("integer_power_q", C.c_int, *([C.c_void_p] * 4),
+                  C.c_size_t, C.c_void_p, C.c_void_p, C.POINTER(C.c_uint32))
         for name, arity in ARITIES.items():
             if name in QUERY_ARITIES:
                 continue
@@ -250,9 +263,108 @@ def verify_binary64(library):
     return count
 
 
+def verify_primitives(library):
+    rng = random.Random(142)
+    a, b, m, result = library.values
+    count = 0
+
+    def check(operation, *inputs, expected, precision=4096, flags=0):
+        nonlocal count
+        case = dict(operation=operation, inputs=list(map(str, inputs)), precision=precision,
+                    emax=9999, emin=-9999, round=6, clamp=0)
+        text, status = library.evaluate(case)
+        assert text == str(expected) and status == flags, (case, text, status, expected)
+        count += 1
+
+    def store(value, operand):
+        status = C.c_uint32()
+        raw = str(operand).encode("ascii")
+        assert library.functions["set_text_exact_q"](value, raw, len(raw), C.byref(status))
+        assert not status.value
+
+    def power(x, e, modulus=None):
+        nonlocal count
+        store(a, x)
+        store(b, e)
+        if modulus is not None:
+            store(m, modulus)
+        expected = pow(x, e, modulus)
+        status = C.c_uint32()
+        assert library.functions["integer_power_q"](
+            result, a, b, m if modulus is not None else None, expected.bit_length(),
+            None, None, C.byref(status)), (x, e, modulus, status.value)
+        assert not status.value and library.text(result) == str(expected), (x, e, modulus)
+        count += 1
+
+    def gcd(x, y, expected):
+        nonlocal count
+        context, status = Context(), C.c_uint32()
+        assert library.functions["context_init"](C.byref(context), 4096)
+        store(a, x)
+        store(b, y)
+        assert library.functions["gcd_q"](result, a, b, C.byref(context), None, None, C.byref(status))
+        assert not status.value and library.text(result) == str(expected), (x, y, expected)
+        count += 1
+
+    for bits in (1, 32, 63, 64, 65, 127, 128, 129, 192, 255, 256, 257, 512,
+                 960, 1023, 1024, 1025, 1536, 2048, 2049, 3072):
+        x = rng.getrandbits(bits) | (1 << (bits - 1))
+        y = rng.getrandbits(bits // 2) | 1
+        check("copy", "-000" + str(x), expected=-x)
+        size, status = C.c_size_t(), C.c_uint32()
+        assert library.functions["coefficient_bits_q"](C.byref(size), result, C.byref(status))
+        assert not status.value and size.value == x.bit_length(), (x, size.value)
+        shift = bits + 64
+        assert library.functions["shift_bits_q"](result, result, shift, 1, C.byref(status))
+        assert not status.value and library.text(result) == str(-x << shift)
+        assert library.functions["coefficient_ctz_q"](C.byref(size), result, C.byref(status))
+        assert size.value == shift + (x & -x).bit_length() - 1
+        assert library.functions["shift_bits_q"](result, result, shift, 0, C.byref(status))
+        assert not status.value and library.text(result) == str(-x)
+        count += 3
+        power(-x, 3)
+        power(-x, (1 << 67) + 1, y)
+        power(-x, 38, y + 1)
+        check("multiply", -x, y, expected=-x*y)
+        check("divint", -x, -y, expected=x // y)
+        check("remainder", -x, y, expected="-" + str(x % y))
+        check("powmod", -x, 37, -y, expected="-" + str(pow(x, 37, y)))
+        check("powmod", x, 26, y + 1, expected=pow(x, 26, y + 1))
+        gcd(-x, y, math.gcd(x, y))
+        gcd(-x*y, str(y*y) + ".000", y * math.gcd(x, y))
+        for delta in (-1, 0, 1):
+            n = x*x + delta
+            exact = C.c_int(-1)
+            store(a, n)
+            assert library.functions["isqrt_q"](a, C.byref(exact), a, None, None, C.byref(status))
+            root = math.isqrt(n)
+            assert not status.value and library.text(a) == str(root) and exact.value == (root*root == n)
+            count += 1
+            precision = len(str(x)) + 3
+            ctx = D.Context(prec=precision, rounding=D.ROUND_HALF_EVEN)
+            expected = ctx.sqrt(D.Decimal(n))
+            flags = (0x40 if ctx.flags[D.Inexact] else 0) | (0x1000 if ctx.flags[D.Rounded] else 0)
+            check("sqrt", n, expected=expected, precision=precision, flags=flags)
+    for exp in (0, 1, 19, 20, 38, 39, 128, 494, 495, 1024, 2048):
+        gcd(f"-1e{exp}", 0, 10**exp)
+    for width in (557, 558, 559, 1880, 1881, 1882, 1900, 3000):
+        x = 10**(width - 1) + rng.getrandbits(190)
+        check("copy", "-000" + str(x), expected=-x)
+    for base in (2, 3, 5, 10, 2**32 - 1, 2**64 - 1, 2**64 + 1):
+        for exponent in (1, 2, 15, 16, 17, 37, 128):
+            power(-base, exponent)
+    power(-1, 2**100 + 1)
+    power(-1, 2**100)
+    for modulus in (1, 2, 2**32 - 1, 2**64 - 2, 2**64 - 1, 2**64 + 1):
+        for exponent in (0, 1, 2, 63, 2**64 - 1, 2**64, 2**64 + 1):
+            power(1 - 2**127, exponent, modulus)
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("library")
+    parser.add_argument("--primitives", action="store_true")
     parser.add_argument("--cases", type=Path)
     parser.add_argument("--failures", type=Path)
     parser.add_argument("--operations", nargs="+",
@@ -262,6 +374,13 @@ def main():
                         default=os.environ.get("LMMC_DECIMAL_REFERENCE_LIBRARY"),
                         help="Independent 64-bit libmpdec 4.0.1 shared library")
     arguments = parser.parse_args()
+    if arguments.primitives:
+        library = Library(arguments.library, arguments.runtime_directory)
+        try:
+            print(json.dumps(dict(primitive_cases=verify_primitives(library))))
+        finally:
+            library.close()
+        return 0
     if not arguments.reference_library:
         parser.error("--reference-library or LMMC_DECIMAL_REFERENCE_LIBRARY is required")
     from mpdec import Reference

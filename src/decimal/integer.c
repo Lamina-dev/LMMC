@@ -1,4 +1,5 @@
 #include <lmmc/decimal_integer.h>
+#include <lmmp/lmmpn.h>
 #include <lmmp/numth.h>
 #include "decimal_internal.h"
 
@@ -13,6 +14,157 @@ int lmmc_decimal_is_prime_u64(uint64_t value) {
  * MIN_ETINY and MAX_EMAX, so these adjusted exponents and differences fit i64. */
 static int64_t adjusted(const lmmc_decimal_t *a) {
     return a->exponent + (int64_t)a->digits - 1;
+}
+
+uint64_t lmmc_decimal_gcd_u64(uint64_t a, uint64_t b) {
+    if (!a || !b) return a | b;
+    return lmmp_gcd_11_(a, b);
+}
+
+size_t lmmc_decimal_bits_u64(uint64_t value) {
+    return (size_t)lmmp_limb_bits_(value);
+}
+
+size_t lmmc_decimal_ctz_u64(uint64_t value) {
+    return value ? (size_t)lmmp_tailing_zeros_(value) : 0;
+}
+
+int lmmc_decimal_coefficient_ctz_q(size_t *out, const lmmc_decimal_t *value,
+                                   uint32_t *status) {
+    const dec_nat *a = &value->coefficient;
+    size_t i = 0;
+    if (value->kind == LMMC_DECIMAL_INFINITY) {
+        *status |= LMMC_DECIMAL_INVALID_OPERATION;
+        return 0;
+    }
+    while (i < a->len && !a->limbs[i]) ++i;
+    if (i > SIZE_MAX / LIMB_BITS) {
+        *status |= LMMC_DECIMAL_INVALID_OPERATION;
+        return 0;
+    }
+    *out = a->len ? i * LIMB_BITS + lmmc_decimal_ctz_u64(a->limbs[i]) : 0;
+    return 1;
+}
+
+static int unscaled(const lmmc_decimal_t *x) {
+    return x->kind == LMMC_DECIMAL_FINITE && !x->exponent;
+}
+
+int lmmc_decimal_shift_bits_q(lmmc_decimal_t *out, const lmmc_decimal_t *value,
+                              size_t count, int left, uint32_t *status) {
+    lmmc_decimal_t tmp;
+    const dec_nat *a = &value->coefficient;
+    size_t words = count / LIMB_BITS;
+    int ok = 0;
+    if (!unscaled(value)) {
+        *status |= LMMC_DECIMAL_INVALID_OPERATION;
+        return 0;
+    }
+    dec_value_init(&tmp, &out->allocator);
+    tmp.negative = value->negative;
+    if (left) {
+        if (a->len && count / 4 >= LMMC_DECIMAL_MAX_PRECISION) goto impossible;
+        if (!dec_nat_shl(&tmp.coefficient, a, count, &tmp.allocator)) goto failed;
+    } else if (words < a->len) {
+        size_t n = a->len - words;
+        if (!dec_nat_reserve(&tmp.coefficient, n, &tmp.allocator)) goto failed;
+        lmmp_shr_(tmp.coefficient.limbs, a->limbs + words, n, count % LIMB_BITS);
+        tmp.coefficient.len = n - !tmp.coefficient.limbs[n - 1];
+    }
+    if (!dec_nat_decimal_digits(&tmp.coefficient, &tmp.digits, &tmp.allocator)) goto failed;
+    if (tmp.digits > LMMC_DECIMAL_MAX_PRECISION) goto impossible;
+    dec_value_move(out, &tmp);
+    ok = 1;
+    goto done;
+impossible:
+    *status |= LMMC_DECIMAL_DIVISION_IMPOSSIBLE;
+    goto done;
+failed:
+    *status |= LMMC_DECIMAL_MALLOC_ERROR;
+done:
+    dec_value_clear(&tmp);
+    return ok;
+}
+
+int lmmc_decimal_gcd_q(lmmc_decimal_t *out, const lmmc_decimal_t *a,
+                       const lmmc_decimal_t *b, const lmmc_decimal_context_t *ctx,
+                       int (*charge)(void *, size_t), void *user, uint32_t *status) {
+    const dec_allocator *alloc = &out->allocator;
+    const lmmc_decimal_t *args[] = {a, b};
+    const dec_nat *v[] = {&a->coefficient, &b->coefficient};
+    dec_nat owned[2], quotient;
+    lmmc_decimal_t tmp;
+    int i, ret = 0, nan;
+    if (!check_context(out, ctx, status)) return 1;
+    nan = dec_propagate_nan(out, a, b, NULL, ctx, status);
+    if (nan) return nan > 0;
+    dec_value_init(&tmp, alloc);
+    dec_nat_init(&owned[0]);
+    dec_nat_init(&owned[1]);
+    dec_nat_init(&quotient);
+    for (i = 0; i < 2; ++i) {
+        const lmmc_decimal_t *arg = args[i];
+        int integer;
+        if (arg->kind != LMMC_DECIMAL_FINITE) goto invalid;
+        if (!v[i]->len) continue;
+        if (adjusted(arg) >= ctx->precision) {
+            dec_special(&tmp, LMMC_DECIMAL_QUIET_NAN, 0,
+                        LMMC_DECIMAL_DIVISION_IMPOSSIBLE, status);
+            goto publish;
+        }
+        if (!arg->exponent) continue;
+        if (charge) {
+            size_t width = arg->digits;
+            if (arg->exponent > 0) width += (size_t)arg->exponent;
+            if (!charge(user, dec_product_work(width, width / 19 + 1))) goto done;
+        }
+        integer = dec_integer_magnitude(&owned[i], arg, alloc);
+        if (integer < 0) goto malloc_error;
+        if (!integer) goto invalid;
+        v[i] = &owned[i];
+    }
+    /* LMMP's one- and two-limb tails need no private heap, even with an
+     * arbitrarily large dividend. Reduce larger pairs in caller-owned
+     * storage so cancellation and allocation errors stay recoverable. */
+    i = dec_nat_cmp(v[0], v[1]) < 0;
+    while (v[1 - i]->len) {
+        const dec_nat *x = v[i], *y = v[1 - i];
+        if (charge) {
+            size_t n = x->len - y->len + 1;
+            size_t cost = n > (SIZE_MAX - x->len) / y->len ? SIZE_MAX : x->len + n * y->len;
+            if (!charge(user, cost)) goto done;
+        }
+        if (y->len <= 2) {
+            tmp.coefficient.len = (size_t)lmmp_gcd_(tmp.coefficient.limbs,
+                x->limbs, x->len, y->limbs, y->len);
+            goto finish;
+        }
+        if (x->len == y->len && (x->limbs[x->len - 1] >> 1) < y->limbs[y->len - 1]) {
+            if (!dec_nat_sub(&owned[i], x, y, alloc)) goto malloc_error;
+        } else if (!dec_nat_divmod(&quotient, &owned[i], x, y, alloc)) goto malloc_error;
+        v[i] = &owned[i];
+        i = 1 - i;
+    }
+    if (v[i] == &owned[i]) dec_nat_move(&tmp.coefficient, &owned[i], alloc);
+    else if (!dec_nat_copy(&tmp.coefficient, v[i], alloc)) goto malloc_error;
+finish:
+    if (!dec_nat_decimal_digits(&tmp.coefficient, &tmp.digits, alloc)) goto malloc_error;
+    if (charge && !charge(user, 0)) goto done;
+publish:
+    dec_value_move(out, &tmp);
+    ret = 1;
+    goto done;
+invalid:
+    dec_special(&tmp, LMMC_DECIMAL_QUIET_NAN, 0, LMMC_DECIMAL_INVALID_OPERATION, status);
+    goto publish;
+malloc_error:
+    *status |= LMMC_DECIMAL_MALLOC_ERROR;
+done:
+    dec_nat_free(&quotient, alloc);
+    dec_nat_free(&owned[0], alloc);
+    dec_nat_free(&owned[1], alloc);
+    dec_value_clear(&tmp);
+    return ret;
 }
 
 static int finite_divmod(lmmc_decimal_t *q, lmmc_decimal_t *r,
@@ -186,45 +338,117 @@ static int integer_coefficient(dec_nat *out, const lmmc_decimal_t *a,
 }
 
 static int mod_multiply(dec_nat *out, const dec_nat *a, const dec_nat *b,
-                         const dec_nat *mod, const dec_allocator *alloc) {
-    dec_nat product, quotient;
-    int ret;
-    dec_nat_init(&product);
-    dec_nat_init(&quotient);
-    ret = dec_nat_mul(&product, a, b, alloc) &&
-          dec_nat_divmod(&quotient, out, &product, mod, alloc);
-    dec_nat_free(&quotient, alloc);
-    dec_nat_free(&product, alloc);
-    return ret;
+                         const dec_nat *mod, dec_nat *product, dec_nat *quotient,
+                         const dec_allocator *alloc) {
+    if (mod->len == 1 && dec_nat_cmp(a, mod) < 0 && dec_nat_cmp(b, mod) < 0) {
+        mp_limb_t q;
+        if (!a->len || !b->len) return dec_nat_set_u64(out, 0);
+        return dec_nat_set_u64(out, lmmp_mulmod_ulong_(a->limbs[0], b->limbs[0], mod->limbs[0], &q));
+    }
+    return dec_nat_mul(product, a, b, alloc) && dec_nat_divmod(quotient, out, product, mod, alloc);
 }
 
+/* Negative return denotes cancellation. Both integer and Decimal powers
+ * reduce unsigned magnitudes here; their residue signs differ. */
 static int mod_power(dec_nat *out, const dec_nat *base, const dec_nat *exp,
-                      const dec_nat *mod, const dec_allocator *alloc) {
-    dec_nat result, x, quotient;
-    size_t i;
-    int bit, ret = 0;
+                     const dec_nat *mod, int (*charge)(void *, size_t), void *user,
+                     const dec_allocator *alloc) {
+    dec_nat result, reduced, quotient, product;
+    size_t bits, cost;
+    int ret = 0;
+    if (mod->len == 1 && mod->limbs[0] == 1) return dec_nat_set_u64(out, 0);
+    if (!exp->len) return dec_nat_set_u64(out, 1);
+    if (!dec_nat_bits(exp, &bits)) return 0;
+    if (charge && !charge(user, dec_product_work(base->len, mod->len))) return -1;
+    if (mod->len == 1 && (mod->limbs[0] & 1) && exp->len == 1) {
+        mp_limb_t m = mod->limbs[0];
+        mp_limb_t b = base->len ? lmmp_mod_1_(base->limbs, base->len, m) : 0;
+        if (charge && !charge(user, bits)) return -1;
+        return dec_nat_set_u64(out, lmmp_powmod_ulong_odd_(b, exp->limbs[0], m));
+    }
     dec_nat_init(&result);
-    dec_nat_init(&x);
+    dec_nat_init(&reduced);
     dec_nat_init(&quotient);
-    dec_nat_set_u64(&result, 1);
-    if (!dec_nat_divmod(&quotient, &result, &result, mod, alloc) ||
-        !dec_nat_divmod(&quotient, &x, base, mod, alloc)) goto done;
-    for (i = 0; i < exp->len; ++i) {
-        mp_limb_t word = exp->limbs[i];
-        for (bit = 0; bit < 64; ++bit) {
-            if ((word & 1) && !mod_multiply(&result, &result, &x, mod, alloc)) goto done;
-            word >>= 1;
-            if (i == exp->len - 1 && !word) break;
-            if (!mod_multiply(&x, &x, &x, mod, alloc)) goto done;
+    dec_nat_init(&product);
+    if (dec_nat_cmp(base, mod) >= 0) {
+        if (!dec_nat_divmod(&quotient, &reduced, base, mod, alloc)) goto done;
+        base = &reduced;
+    }
+    if (!dec_nat_copy(&result, base, alloc)) goto done;
+    cost = dec_product_work(mod->len, mod->len);
+    while (bits > 1 && result.len && !(base->len == 1 && base->limbs[0] == 1)) {
+        size_t bit = bits - 2;
+        int multiply = (int)((exp->limbs[bit / LIMB_BITS] >> (bit % LIMB_BITS)) & 1);
+        --bits;
+        if (charge && !charge(user, dec_product_work(cost, multiply ? 4 : 2))) {
+            ret = -1;
+            goto done;
         }
+        if (!mod_multiply(&result, &result, &result, mod, &product, &quotient, alloc)) goto done;
+        if (multiply && !mod_multiply(&result, &result, base, mod, &product, &quotient, alloc))
+            goto done;
     }
     dec_nat_move(out, &result, alloc);
     ret = 1;
 done:
+    dec_nat_free(&product, alloc);
     dec_nat_free(&quotient, alloc);
-    dec_nat_free(&x, alloc);
+    dec_nat_free(&reduced, alloc);
     dec_nat_free(&result, alloc);
     return ret;
+}
+
+int lmmc_decimal_integer_power_q(lmmc_decimal_t *out, const lmmc_decimal_t *base,
+                                 const lmmc_decimal_t *exponent, const lmmc_decimal_t *modulus,
+                                 size_t max_bits, int (*charge)(void *, size_t), void *user,
+                                 uint32_t *status) {
+    const dec_nat *b = &base->coefficient, *e = &exponent->coefficient;
+    const dec_allocator *alloc = &out->allocator;
+    lmmc_decimal_t tmp;
+    size_t bits;
+    int ok, negative;
+    if (!unscaled(base) || !unscaled(exponent) || (exponent->negative && e->len) ||
+        (!b->len && !e->len) ||
+        (modulus && (!unscaled(modulus) || modulus->negative || !modulus->coefficient.len))) {
+        *status |= LMMC_DECIMAL_INVALID_OPERATION;
+        return 0;
+    }
+    if (charge && !charge(user, b->len)) return 0;
+    dec_value_init(&tmp, alloc);
+    negative = base->negative && e->len && (e->limbs[0] & 1);
+    if (modulus) {
+        const dec_nat *m = &modulus->coefficient;
+        ok = mod_power(&tmp.coefficient, b, e, m, charge, user, alloc);
+        if (ok > 0 && negative && tmp.coefficient.len)
+            ok = dec_nat_sub(&tmp.coefficient, m, &tmp.coefficient, alloc);
+    } else {
+        if (!dec_nat_bits(b, &bits)) goto impossible;
+        /* For |base| >= 2 the result needs at least 1 + e*(bits-1) bits. */
+        if (bits > 1 && e->len && (e->len > 1 || !max_bits ||
+            e->limbs[0] > (max_bits - 1) / (bits - 1) ||
+            e->limbs[0] > UINT64_C(4) * LMMC_DECIMAL_MAX_PRECISION / (bits - 1)))
+            goto impossible;
+        if (e->len > 1) ok = dec_nat_copy(&tmp.coefficient, b, alloc);
+        else ok = dec_nat_pow(&tmp.coefficient, b, e->len ? e->limbs[0] : 0, charge, user, alloc);
+        tmp.negative = negative;
+    }
+    if (ok < 0) goto done;
+    if (!ok) goto failed;
+    if (!dec_nat_bits(&tmp.coefficient, &bits) || bits > max_bits) goto impossible;
+    if (!dec_nat_decimal_digits(&tmp.coefficient, &tmp.digits, alloc)) goto failed;
+    if (tmp.digits > LMMC_DECIMAL_MAX_PRECISION) goto impossible;
+    if (charge && !charge(user, 0)) goto done;
+    dec_value_move(out, &tmp);
+    dec_value_clear(&tmp);
+    return 1;
+impossible:
+    *status |= LMMC_DECIMAL_DIVISION_IMPOSSIBLE;
+    goto done;
+failed:
+    *status |= LMMC_DECIMAL_MALLOC_ERROR;
+done:
+    dec_value_clear(&tmp);
+    return 0;
 }
 
 int lmmc_decimal_powmod_q(lmmc_decimal_t *out, const lmmc_decimal_t *base,
@@ -279,14 +503,14 @@ int lmmc_decimal_powmod_q(lmmc_decimal_t *out, const lmmc_decimal_t *base,
     dec_nat_set_u64(&ten, 10);
     if (base->exponent > 0) {
         dec_nat_set_u64(&power, (uint64_t)base->exponent);
-        if (!mod_power(&factor, &ten, &power, &m, alloc) ||
-            !mod_multiply(&b, &b, &factor, &m, alloc)) goto done;
+        if (!mod_power(&factor, &ten, &power, &m, NULL, NULL, alloc) ||
+            !mod_multiply(&b, &b, &factor, &m, &next, &checkpoint, alloc)) goto done;
     }
-    if (!mod_power(&tmp.coefficient, &b, &e, &m, alloc)) goto done;
+    if (!mod_power(&tmp.coefficient, &b, &e, &m, NULL, NULL, alloc)) goto done;
     remaining = exponent->exponent > 0 ? (uint64_t)exponent->exponent : 0;
     if (remaining && !dec_nat_copy(&checkpoint, &tmp.coefficient, alloc)) goto done;
     while (remaining) {
-        if (!mod_power(&next, &tmp.coefficient, &ten, &m, alloc)) goto done;
+        if (!mod_power(&next, &tmp.coefficient, &ten, &m, NULL, NULL, alloc)) goto done;
         dec_nat_move(&tmp.coefficient, &next, alloc);
         --remaining;
         ++period;
@@ -352,11 +576,9 @@ static int get_magnitude(uint64_t *out, const lmmc_decimal_t *a, uint64_t positi
     if (!dec_nat_compare_scaled(&a->coefficient, a->exponent, &limit, 0, &order, alloc))
         goto malloc_error;
     if (order > 0) goto invalid_value;
-    if (!dec_is_integer(&integral, a, alloc, status)) goto malloc_error;
+    integral = dec_integer_magnitude(&value, a, alloc);
+    if (integral < 0) goto malloc_error;
     if (!integral) goto invalid_value;
-    if (!integer_coefficient(&value, a, alloc) ||
-        (a->exponent > 0 && !dec_nat_mul_pow10(&value, &value, (uint64_t)a->exponent, alloc)))
-        goto malloc_error;
     *out = value.len ? value.limbs[0] : 0;
     ret = 1;
     goto done;

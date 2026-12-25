@@ -4,32 +4,11 @@
 
 #include <string.h>
 
-static uint32_t divide_word(dec_nat *a, uint32_t base) {
-    uint32_t rem;
-    if (!a->len) return 0;
-    rem = (uint32_t)lmmp_div_1_(a->limbs, a->limbs, (mp_size_t)a->len, base);
-    while (a->len && !a->limbs[a->len - 1]) --a->len;
-    return rem;
-}
-
-static int multiply_add(dec_nat *a, uint32_t base, uint32_t digit,
-                         const dec_allocator *alloc) {
-    mp_limb_t carry;
-    if (!a->len) return dec_nat_set_u64(a, digit);
-    carry = lmmp_mul_1_(a->limbs, a->limbs, (mp_size_t)a->len, base);
-    carry += lmmp_add_1_(a->limbs, a->limbs, (mp_size_t)a->len, digit);
-    if (carry) {
-        if (a->len == SIZE_MAX || !dec_nat_reserve(a, a->len + 1, alloc)) return 0;
-        a->limbs[a->len++] = carry;
-    }
-    return 1;
-}
-
 int lmmc_decimal_from_triple_q(lmmc_decimal_t *out,
                                const lmmc_decimal_triple_t *triple,
                                uint32_t *status) {
     lmmc_decimal_t tmp;
-    dec_nat count;
+    char digits[40];
     if ((triple->sign != 0 && triple->sign != 1) ||
         triple->kind < LMMC_DECIMAL_FINITE ||
         triple->kind > LMMC_DECIMAL_SIGNALING_NAN) goto invalid;
@@ -42,14 +21,8 @@ int lmmc_decimal_from_triple_q(lmmc_decimal_t *out,
     tmp.kind = triple->kind;
     tmp.negative = triple->sign;
     tmp.exponent = triple->exponent;
-    dec_nat_init(&count);
-    /* Two inline limbs suffice, so this copy cannot allocate. */
-    dec_nat_copy(&count, &tmp.coefficient, &tmp.allocator);
-    tmp.digits = 0;
-    while (count.len) {
-        divide_word(&count, 10);
-        ++tmp.digits;
-    }
+    tmp.digits = (size_t)lmmp_to_decimal_(digits, tmp.coefficient.limbs,
+                                          (mp_size_t)tmp.coefficient.len);
     if (tmp.kind == LMMC_DECIMAL_FINITE) {
         if (!tmp.digits) tmp.digits = 1;
         if (tmp.exponent < LMMC_DECIMAL_MIN_ETINY ||
@@ -115,8 +88,12 @@ static int import_array(lmmc_decimal_t *out, const void *data, size_t count,
     tmp.negative = sign;
     while (count && !array_digit(data, count - 1, wide)) --count;
     for (i = count; i; --i) {
-        if (!multiply_add(&tmp.coefficient, base, array_digit(data, i - 1, wide),
-                          &tmp.allocator)) goto done;
+        mp_limb_t carry = dec_nat_mul_add_word(&tmp.coefficient, base, array_digit(data, i - 1, wide));
+        if (carry) {
+            if (!dec_nat_reserve(&tmp.coefficient, tmp.coefficient.len + 1, &tmp.allocator))
+                goto done;
+            tmp.coefficient.limbs[tmp.coefficient.len++] = carry;
+        }
     }
     if (!dec_finish(&tmp, 0, ctx, &flags)) goto done;
     dec_value_move(out, &tmp);
@@ -127,12 +104,11 @@ done:
     return ret;
 }
 
-/* 1 integer, 0 mathematical error, -1 allocation failure. */
-static int integer_magnitude(dec_nat *out, const lmmc_decimal_t *value,
-                              const dec_allocator *alloc) {
+int dec_integer_magnitude(dec_nat *out, const lmmc_decimal_t *value,
+                          const dec_allocator *alloc) {
     int nonzero, half;
     if (value->kind != LMMC_DECIMAL_FINITE) return 0;
-    if (!value->coefficient.len) return 1;
+    if (!value->coefficient.len) return dec_nat_set_u64(out, 0);
     if (value->exponent >= 0)
         return dec_nat_mul_pow10(out, &value->coefficient, (uint64_t)value->exponent, alloc) ? 1 : -1;
     if ((uint64_t)(-value->exponent) >= (uint64_t)value->digits) return 0;
@@ -152,7 +128,7 @@ static size_t export_array(void **data, size_t *capacity, uint32_t base,
     dec_nat_init(&magnitude);
     if (base < 2 || (!wide && base > 65536)) goto invalid;
     if (*capacity > SIZE_MAX / item) goto malloc_error;
-    integer = integer_magnitude(&magnitude, value, alloc);
+    integer = dec_integer_magnitude(&magnitude, value, alloc);
     if (integer < 0) goto malloc_error;
     if (!integer) goto invalid;
     do {
@@ -171,7 +147,7 @@ static size_t export_array(void **data, size_t *capacity, uint32_t base,
             } else if (!lmmc_decimal_buffer_resize(&digits, &cap, next, item, 0,
                                                     alloc, status)) goto malloc_error;
         }
-        digit = divide_word(&magnitude, base);
+        digit = (uint32_t)dec_nat_div_word(&magnitude, base);
         if (wide) ((uint32_t *)digits)[count] = digit;
         else ((uint16_t *)digits)[count] = (uint16_t)digit;
         ++count;
@@ -215,11 +191,33 @@ size_t lmmc_decimal_size_in_base_q(const lmmc_decimal_t *value, uint32_t base,
         *status |= LMMC_DECIMAL_INVALID_OPERATION;
         return SIZE_MAX;
     }
+    if (base == 10 && value->kind == LMMC_DECIMAL_FINITE) {
+        if (!value->coefficient.len) return 1;
+        if (!dec_is_integer(&integer, value, &alloc, status)) return SIZE_MAX;
+        if (!integer) {
+            *status |= LMMC_DECIMAL_INVALID_OPERATION;
+            return SIZE_MAX;
+        }
+        if ((uint64_t)((int64_t)value->digits + value->exponent) >= SIZE_MAX) {
+            *status |= LMMC_DECIMAL_MALLOC_ERROR;
+            return SIZE_MAX;
+        }
+        return (size_t)((int64_t)value->digits + value->exponent);
+    }
     dec_nat_init(&magnitude);
-    integer = integer_magnitude(&magnitude, value, &alloc);
+    if (!(base & (base - 1)) && value->kind == LMMC_DECIMAL_FINITE && !value->exponent)
+        integer = 1;
+    else integer = dec_integer_magnitude(&magnitude, value, &alloc);
     if (integer <= 0) {
         *status |= integer < 0 ? LMMC_DECIMAL_MALLOC_ERROR : LMMC_DECIMAL_INVALID_OPERATION;
         count = SIZE_MAX;
+    } else if (!(base & (base - 1))) {
+        size_t bits, width = (size_t)lmmp_tailing_zeros_(base);
+        const dec_nat *a = value->exponent ? &magnitude : &value->coefficient;
+        if (!dec_nat_bits(a, &bits)) {
+            *status |= LMMC_DECIMAL_MALLOC_ERROR;
+            count = SIZE_MAX;
+        } else count = bits ? (bits - 1) / width + 1 : 1;
     } else do {
         if (count == SIZE_MAX - 1) {
             *status |= LMMC_DECIMAL_MALLOC_ERROR;
@@ -227,7 +225,7 @@ size_t lmmc_decimal_size_in_base_q(const lmmc_decimal_t *value, uint32_t base,
             break;
         }
         ++count;
-        divide_word(&magnitude, base);
+        dec_nat_div_word(&magnitude, base);
     } while (magnitude.len);
     dec_nat_free(&magnitude, &alloc);
     return count;

@@ -92,6 +92,102 @@ static int binary_case(binary_q op, const char *left, const char *right,
     return 1;
 }
 
+static int gcd_q(lmmc_decimal_t *out, const lmmc_decimal_t *a, const lmmc_decimal_t *b,
+                 const lmmc_decimal_context_t *ctx, uint32_t *status) {
+    return lmmc_decimal_gcd_q(out, a, b, ctx, NULL, NULL, status);
+}
+
+static int stop_second(void *user, size_t steps) {
+    return !steps || ++*(unsigned *)user < 2;
+}
+
+static int gcd_cases(void) {
+    lmmc_decimal_context_t ctx;
+    uint32_t status = LMMC_DECIMAL_CLAMPED;
+    unsigned calls = 0;
+    const char *large = "718281828459045235360287471352662497757247093699959574966967627";
+    lmmc_decimal_t *a = lmmc_decimal_new(NULL, &status);
+    lmmc_decimal_t *b = lmmc_decimal_new(NULL, &status);
+    CHECK(a && b && lmmc_decimal_context_init(&ctx, 100));
+    CHECK(lmmc_decimal_gcd_u64(0, 0) == 0);
+    CHECK(lmmc_decimal_gcd_u64(0, UINT64_MAX) == UINT64_MAX);
+    CHECK(lmmc_decimal_gcd_u64(UINT64_MAX, UINT64_C(4294967295)) == UINT64_C(4294967295));
+    CHECK(binary_case(gcd_q, "-0.00", "0e999999999999999999", "0", 0, &ctx));
+    CHECK(binary_case(gcd_q, "-1.2000e3", "-3.60e2", "120", 0, &ctx));
+    CHECK(binary_case(gcd_q, "-1e40", "75.0000", "25", 0, &ctx));
+    CHECK(binary_case(gcd_q, "-9223372036854775808", "-0", "9223372036854775808", 0, &ctx));
+    CHECK(binary_case(gcd_q, "1.25", "5", "NaN", INVALID, &ctx));
+    CHECK(binary_case(gcd_q, "Infinity", "0", "NaN", INVALID, &ctx));
+    CHECK(binary_case(gcd_q, "-sNaN45", "5", "-NaN45", INVALID, &ctx));
+    CHECK(binary_case(gcd_q, "1e999999999999999999", "2", "NaN", IMPOSSIBLE, &ctx));
+    CHECK(set(a, large) && set(b, "314159265358979323846264338327950288419716939937510582097494459"));
+    CHECK(!lmmc_decimal_gcd_q(a, a, b, &ctx, stop_second, &calls, &status));
+    CHECK(calls == 2 && status == LMMC_DECIMAL_CLAMPED && equals(a, large));
+    lmmc_decimal_delete(b);
+    lmmc_decimal_delete(a);
+    return 1;
+}
+
+static int exact_integers(void) {
+    const char *wide = "18446744073709551617";
+    uint32_t status = 0;
+    unsigned calls = 0;
+    int exact = -1;
+    size_t zeros = 0;
+    lmmc_decimal_t *a = lmmc_decimal_new(NULL, &status);
+    lmmc_decimal_t *e = lmmc_decimal_new(NULL, &status);
+    lmmc_decimal_t *m = lmmc_decimal_new(NULL, &status);
+    CHECK(a && e && m);
+    CHECK(!lmmc_decimal_bits_u64(0) && !lmmc_decimal_ctz_u64(0));
+    CHECK(lmmc_decimal_bits_u64(UINT64_MAX) == 64);
+    CHECK(lmmc_decimal_ctz_u64(UINT64_C(1) << 63) == 63);
+    CHECK(lmmc_decimal_isqrt_u64(UINT64_MAX) == UINT32_MAX);
+    CHECK(set(a, "-3") && set(e, "5") && set(m, "10"));
+    CHECK(lmmc_decimal_integer_power_q(m, a, e, m, 3, NULL, NULL, &status));
+    CHECK(!status && equals(m, "7"));
+    CHECK(!lmmc_decimal_integer_power_q(a, a, e, NULL, 7, NULL, NULL, &status));
+    CHECK(status == IMPOSSIBLE && equals(a, "-3"));
+    status = 0;
+    CHECK(lmmc_decimal_integer_power_q(e, a, e, NULL, 8, NULL, NULL, &status));
+    CHECK(!status && equals(e, "-243"));
+    CHECK(!lmmc_decimal_isqrt_q(a, &exact, a, NULL, NULL, &status));
+    CHECK(status == INVALID && exact == -1 && equals(a, "-3"));
+    status = 0;
+    CHECK(lmmc_decimal_shift_bits_q(a, a, 130, 1, &status));
+    CHECK(lmmc_decimal_coefficient_ctz_q(&zeros, a, &status) && zeros == 130);
+    CHECK(lmmc_decimal_shift_bits_q(a, a, 131, 0, &status) && equals(a, "-1"));
+    CHECK(lmmc_decimal_shift_bits_q(a, a, SIZE_MAX, 0, &status) && equals(a, "-0"));
+    CHECK(lmmc_decimal_isqrt_q(a, &exact, a, NULL, NULL, &status));
+    CHECK(!status && exact == 1 && equals(a, "0"));
+    CHECK(set(a, "2.0") && set(e, "10"));
+    CHECK(!lmmc_decimal_shift_bits_q(a, a, 1, 1, &status));
+    CHECK(status == INVALID && equals(a, "2.0"));
+    status = 0;
+    CHECK(!lmmc_decimal_integer_power_q(a, a, e, NULL, SIZE_MAX, NULL, NULL, &status));
+    CHECK(status == INVALID && equals(a, "2.0"));
+    CHECK(set(a, wide) && set(e, "31"));
+    status = LMMC_DECIMAL_CLAMPED;
+    CHECK(!lmmc_decimal_integer_power_q(a, a, e, NULL, SIZE_MAX, stop_second, &calls, &status));
+    CHECK(calls == 2 && status == LMMC_DECIMAL_CLAMPED && equals(a, wide));
+    calls = 0;
+    CHECK(!lmmc_decimal_integer_power_q(a, a, e, m, SIZE_MAX, stop_second, &calls, &status));
+    CHECK(calls == 2 && status == LMMC_DECIMAL_CLAMPED && equals(a, wide));
+    {
+        char large[702];
+        memset(large, '9', sizeof(large) - 1);
+        large[sizeof(large) - 1] = '\0';
+        CHECK(set(a, large));
+        calls = 0;
+        exact = -1;
+        CHECK(!lmmc_decimal_isqrt_q(a, &exact, a, stop_second, &calls, &status));
+        CHECK(calls == 2 && status == LMMC_DECIMAL_CLAMPED && exact == -1 && equals(a, large));
+    }
+    lmmc_decimal_delete(a);
+    lmmc_decimal_delete(e);
+    lmmc_decimal_delete(m);
+    return 1;
+}
+
 static int pair_case(const char *left, const char *right, const char *quotient,
                       const char *remainder, uint32_t flags,
                       const lmmc_decimal_context_t *ctx) {
@@ -440,6 +536,15 @@ static int extremes(void) {
     return 1;
 }
 
+static int exact_op(int op, lmmc_decimal_t *out, const lmmc_decimal_t *a,
+                    const lmmc_decimal_t *e, const lmmc_decimal_t *m,
+                    int *exact, uint32_t *status) {
+    if (op == 0) return lmmc_decimal_isqrt_q(out, exact, a, NULL, NULL, status);
+    if (op == 1) return lmmc_decimal_shift_bits_q(out, a, 65, 1, status);
+    return lmmc_decimal_integer_power_q(out, a, e, op == 2 ? NULL : m, SIZE_MAX,
+                                        NULL, NULL, status);
+}
+
 static int allocation_failures(void) {
     const char *large = "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890";
     const char *divisor = "100000000000000000000000000000000000000000000000000000000000000000000000000000000001";
@@ -503,9 +608,9 @@ static int allocation_failures(void) {
             }
         }
     }
-    for (op = 0; op < 4; ++op) {
-        binary_q binary = op == 0 ? lmmc_decimal_divint_q : op == 1 ? lmmc_decimal_remainder_q
-                                                                 : lmmc_decimal_remainder_near_q;
+    for (op = 0; op < 5; ++op) {
+        binary_q binary = op == 0 ? lmmc_decimal_divint_q : op == 1 ? lmmc_decimal_remainder_q :
+                          op == 4 ? gcd_q : lmmc_decimal_remainder_near_q;
         CHECK(set(q, "42"));
         heaps[0].calls = 0;
         status = 0;
@@ -525,6 +630,25 @@ static int allocation_failures(void) {
             heaps[0].fail_at = 0;
             CHECK(!ok && status == LMMC_DECIMAL_MALLOC_ERROR && heaps[0].live == live);
             CHECK(equals(q, "42"));
+        }
+    }
+    for (op = 0; op < 4; ++op) {
+        int exact;
+        for (ordinal = 1;; ++ordinal) {
+            CHECK(set(q, large));
+            exact = -1;
+            live = heaps[0].live;
+            heaps[0].calls = 0;
+            heaps[0].fail_at = ordinal;
+            status = LMMC_DECIMAL_CLAMPED;
+            ok = exact_op(op, q, q, e, b, &exact, &status);
+            heaps[0].fail_at = 0;
+            if (ok) {
+                CHECK(ordinal > 1 && status == LMMC_DECIMAL_CLAMPED);
+                break;
+            }
+            CHECK(status == (LMMC_DECIMAL_CLAMPED | LMMC_DECIMAL_MALLOC_ERROR));
+            CHECK(exact == -1 && equals(q, large) && heaps[0].live == live);
         }
     }
     {
@@ -592,6 +716,7 @@ static int allocation_failures(void) {
 
 
 int main(void) {
-    return identity() && finite() && specials() && powers() && conversions() && extremes() &&
+    return identity() && finite() && specials() && gcd_cases() && exact_integers() &&
+           powers() && conversions() && extremes() &&
            allocation_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

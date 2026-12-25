@@ -84,6 +84,14 @@ lmmc_decimal_remainder_near_q
 lmmc_decimal_divmod_q
 lmmc_decimal_powmod_q
 lmmc_decimal_is_prime_u64
+lmmc_decimal_gcd_u64
+lmmc_decimal_gcd_q
+lmmc_decimal_bits_u64
+lmmc_decimal_ctz_u64
+lmmc_decimal_isqrt_u64
+lmmc_decimal_shift_bits_q
+lmmc_decimal_isqrt_q
+lmmc_decimal_integer_power_q
 lmmc_decimal_set_i64_exact_q
 lmmc_decimal_set_u64_exact_q
 lmmc_decimal_get_i64_q
@@ -122,4 +130,5 @@ lmmc_decimal_adjusted_exponent_q
 lmmc_decimal_hash_representation
 lmmc_decimal_same_representation
 lmmc_decimal_coefficient_bits_q
+lmmc_decimal_coefficient_ctz_q
 lmmc_decimal_sum_products_q

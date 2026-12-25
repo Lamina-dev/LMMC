@@ -186,13 +186,8 @@ int lmmc_decimal_shift_right_inplace_q(lmmc_decimal_t *value, int *round_digit,
     }
     while (left) {
         unsigned chunk = left > 19 ? 19 : (unsigned)left;
-        divisor = UINT64_C(10000000000000000000);
-        if (chunk != 19) {
-            divisor = 1;
-            for (unsigned i = 0; i < chunk; ++i) divisor *= 10;
-        }
-        remainder = lmmp_div_1_(a->limbs, a->limbs, (mp_size_t)a->len, divisor);
-        while (a->len && !a->limbs[a->len - 1]) --a->len;
+        divisor = dec_powers10[chunk];
+        remainder = dec_nat_div_word(a, divisor);
         left -= chunk;
         if (left) sticky |= remainder != 0;
     }

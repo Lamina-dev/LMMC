@@ -34,11 +34,20 @@ static inline int check_context(lmmc_decimal_t *out, const lmmc_decimal_context_
  * remainder is nonzero, and its comparison (-1,0,1) with half the divisor.
  * Power may exceed native allocation bounds: such division is resolved from
  * the existing coefficient's digit count without materializing the divisor. */
+extern const uint64_t dec_powers10[20];
+unsigned dec_word_digits(uint64_t value);
 int dec_nat_decimal_digits(const dec_nat *a, size_t *digits, const dec_allocator *allocator);
 int dec_nat_mul_pow10(dec_nat *out, const dec_nat *a, uint64_t power,
                      const dec_allocator *allocator);
 int dec_nat_pow_u32(dec_nat *out, uint32_t base, uint64_t power,
                     const dec_allocator *allocator);
+/* A negative return indicates cancellation. */
+int dec_nat_pow(dec_nat *out, const dec_nat *base, uint64_t power,
+                int (*charge)(void *, size_t), void *user, const dec_allocator *allocator);
+
+static inline size_t dec_product_work(size_t a, size_t b) {
+    return a && b > SIZE_MAX / a ? SIZE_MAX : a * b;
+}
 /* Coefficient zero reports zero trailing places. */
 int dec_nat_trailing_zeros(const dec_nat *a, size_t *zeros,
                            const dec_allocator *allocator);
@@ -49,6 +58,9 @@ int dec_nat_compare_scaled(const dec_nat *a, int64_t a_exponent,
                            const dec_nat *b, int64_t b_exponent,
                            int *order, const dec_allocator *allocator);
 
+/* 1 integer, 0 mathematical error, -1 allocation failure. */
+int dec_integer_magnitude(dec_nat *out, const lmmc_decimal_t *value,
+                          const dec_allocator *allocator);
 int dec_is_integer(int *out, const lmmc_decimal_t *value,
                    const dec_allocator *allocator, uint32_t *status);
 

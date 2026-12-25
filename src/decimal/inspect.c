@@ -43,37 +43,24 @@ int lmmc_decimal_same_representation(const lmmc_decimal_t *left,
 
 int lmmc_decimal_coefficient_bits_q(size_t *out, const lmmc_decimal_t *value,
                                     uint32_t *status) {
-    size_t bits = 0;
-    if (value->kind == LMMC_DECIMAL_INFINITY) goto invalid;
-    if (value->coefficient.len) {
-        const size_t lower_words = value->coefficient.len - 1;
-        bits = (size_t)(64 - lmmp_leading_zeros_(value->coefficient.limbs[lower_words]));
-        if (lower_words > (SIZE_MAX - bits) / 64) goto invalid;
-        bits += lower_words * 64;
-    }
-    *out = bits;
-    return 1;
-invalid:
+    if (value->kind != LMMC_DECIMAL_INFINITY && dec_nat_bits(&value->coefficient, out))
+        return 1;
     *status |= LMMC_DECIMAL_INVALID_OPERATION;
     return 0;
 }
 
 lmmc_decimal_word_info_t lmmc_decimal_word_info(uint64_t word) {
     lmmc_decimal_word_info_t info;
-    info.digits = 1;
+    info.digits = dec_word_digits(word);
     info.lsd = (unsigned)(word % 10);
     info.odd = (int)(word & 1);
-    while (word >= 10) {
-        word /= 10;
-        ++info.digits;
-    }
-    info.msd = (unsigned)word;
+    info.msd = (unsigned)(word / dec_powers10[info.digits - 1]);
     return info;
 }
 
 unsigned lmmc_decimal_exponent_digits(int64_t exponent) {
     uint64_t magnitude = exponent < 0 ? UINT64_C(0) - (uint64_t)exponent : (uint64_t)exponent;
-    return lmmc_decimal_word_info(magnitude).digits;
+    return dec_word_digits(magnitude);
 }
 
 size_t lmmc_decimal_digits_to_size(size_t digits) {
@@ -98,8 +85,8 @@ int lmmc_decimal_coefficient_info_q(lmmc_decimal_coefficient_info_t *out,
         }
         info.zero = 0;
         info.odd = (int)(value->coefficient.limbs[0] & 1);
-        info.lsd = (unsigned)lmmp_div_1_(NULL, value->coefficient.limbs,
-                                       (mp_size_t)value->coefficient.len, 10);
+        info.lsd = (unsigned)lmmp_mod_1_(value->coefficient.limbs,
+                                        (mp_size_t)value->coefficient.len, 10);
         if (value->digits <= LMMC_DECIMAL_WORD_DIGITS) {
             info.msword = value->coefficient.limbs[0];
         } else {

@@ -3,7 +3,8 @@ project(LMMCDecimal LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
-option(BUILD_TESTING "Build Decimal tests" OFF)
+option(BUILD_TESTING "Build tests" ON)
+option(LMMC_BUILD_TESTS "Build LMMC tests" ${PROJECT_IS_TOP_LEVEL})
 option(LMMC_DECIMAL_BUILD_SHARED "Build the shared Decimal library" ON)
 option(LMMC_DECIMAL_WARNINGS_AS_ERRORS "Treat Decimal warnings as errors" OFF)
 set(LMMC_DECIMAL_DECTEST_ARCHIVE "" CACHE FILEPATH
@@ -112,7 +113,7 @@ if(_decimal_owns_lmmp)
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/LMMCDecimal)
 endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND LMMC_BUILD_TESTS)
     enable_testing()
     foreach(_name context value round arithmetic binary64 compare quantum digits integer
                   roots transcend convert memory inspect fused_products)
@@ -165,6 +166,10 @@ if(BUILD_TESTING)
             "${_lmmc_root}/cmake/test_fetch_dectest.py")
         set_tests_properties(test_decimal_fetch_dectest PROPERTIES TIMEOUT 0)
         get_filename_component(_decimal_compiler_directory "${CMAKE_C_COMPILER}" DIRECTORY)
+        add_test(NAME test_decimal_primitives COMMAND "${Python3_EXECUTABLE}" -B
+            "${_lmmc_root}/tests/decimal/verify.py" "$<TARGET_FILE:lmmc_decimal>"
+            --primitives --runtime-directory "${_decimal_compiler_directory}"
+            --runtime-directory "$<TARGET_FILE_DIR:lmmp>")
         add_test(NAME test_decimal_reference COMMAND "${Python3_EXECUTABLE}"
             "${_lmmc_root}/tests/decimal/verify.py" "$<TARGET_FILE:lmmc_decimal>"
             --failures "${CMAKE_CURRENT_BINARY_DIR}/reference-failures.json"
@@ -172,7 +177,7 @@ if(BUILD_TESTING)
             --runtime-directory "$<TARGET_FILE_DIR:lmmp>")
         set_tests_properties(test_decimal_reference PROPERTIES TIMEOUT 0)
         if(LMMC_DECIMAL_TEST_PRELOAD)
-            set_tests_properties(test_decimal_reference PROPERTIES
+            set_tests_properties(test_decimal_reference test_decimal_primitives PROPERTIES
                 ENVIRONMENT "LD_PRELOAD=${LMMC_DECIMAL_TEST_PRELOAD}")
         endif()
         if(LMMC_DECIMAL_DECTEST_ARCHIVE)

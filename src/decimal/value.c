@@ -1,4 +1,5 @@
 #include "decimal_internal.h"
+#include <lmmp/lmmpn.h>
 
 #include <string.h>
 
@@ -378,10 +379,7 @@ char *lmmc_decimal_to_scientific(const lmmc_decimal_t *value, int capitals,
         }
         if (show_exp) {
             magnitude = exponent < 0 ? UINT64_C(0) - (uint64_t)exponent : (uint64_t)exponent;
-            do {
-                exptext[expdigits++] = (char)('0' + magnitude % 10);
-                magnitude /= 10;
-            } while (magnitude);
+            expdigits = (size_t)lmmp_to_decimal_(exptext, &magnitude, 1);
             if (!add_size(&len, expdigits + 2)) goto malloc_error;
         }
         if (!prefix && !show_exp && place == (int64_t)n) {

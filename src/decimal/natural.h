@@ -32,6 +32,12 @@ int dec_nat_reserve(dec_nat *a, size_t count, const dec_allocator *alloc);
 int dec_nat_set_u64(dec_nat *a, uint64_t value);
 int dec_nat_copy(dec_nat *dst, const dec_nat *src, const dec_allocator *alloc);
 void dec_nat_move(dec_nat *dst, dec_nat *src, const dec_allocator *alloc);
+int dec_nat_bits(const dec_nat *a, size_t *length);
+/* In place: a = a * base + digit (return carry), or a /= base (return remainder).
+ * Require base >= 2 and digit < base. Append a nonzero carry before using a. */
+mp_limb_t dec_nat_mul_add_word(dec_nat *a, mp_limb_t base, mp_limb_t digit);
+mp_limb_t dec_nat_div_word(dec_nat *a, mp_limb_t base);
+int dec_nat_shl(dec_nat *out, const dec_nat *a, size_t shift, const dec_allocator *alloc);
 int dec_nat_cmp(const dec_nat *a, const dec_nat *b);
 int dec_nat_add(dec_nat *dst, const dec_nat *a, const dec_nat *b,
                 const dec_allocator *alloc);

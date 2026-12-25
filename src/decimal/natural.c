@@ -1,5 +1,6 @@
 #include "natural.h"
 
+#include <lmmc/decimal_inspect.h>
 #include <lmmp/lmmpn.h>
 #include <string.h>
 
@@ -79,6 +80,54 @@ void dec_nat_move(dec_nat *dst, dec_nat *src, const dec_allocator *alloc) {
     dec_nat_init(src);
 }
 
+int dec_nat_bits(const dec_nat *a, size_t *length) {
+    size_t low, high;
+    if (!a->len) {
+        *length = 0;
+        return 1;
+    }
+    low = a->len - 1;
+    high = (size_t)lmmp_limb_bits_(a->limbs[low]);
+    if (low > (SIZE_MAX - high) / LIMB_BITS) return 0;
+    *length = low * LIMB_BITS + high;
+    return 1;
+}
+
+mp_limb_t dec_nat_mul_add_word(dec_nat *a, mp_limb_t base, mp_limb_t digit) {
+    mp_limb_t carry;
+    if (!a->len) {
+        dec_nat_set_u64(a, digit);
+        return 0;
+    }
+    carry = lmmp_mul_1_(a->limbs, a->limbs, (mp_size_t)a->len, base);
+    if (digit) carry += lmmp_add_1_(a->limbs, a->limbs, (mp_size_t)a->len, digit);
+    return carry;
+}
+
+mp_limb_t dec_nat_div_word(dec_nat *a, mp_limb_t base) {
+    mp_limb_t remainder;
+    if (!a->len) return 0;
+    remainder = lmmp_div_1_(a->limbs, a->limbs, (mp_size_t)a->len, base);
+    dec_nat_normalize(a);
+    return remainder;
+}
+
+int dec_nat_shl(dec_nat *out, const dec_nat *a, size_t shift, const dec_allocator *alloc) {
+    size_t n = a->len, words = shift / LIMB_BITS, count;
+    unsigned bits = (unsigned)(shift % LIMB_BITS);
+    mp_limb_t carry;
+    if (!n) return dec_nat_set_u64(out, 0);
+    if (!shift) return dec_nat_copy(out, a, alloc);
+    if (!dec_nat_sum_count(n, words + (bits != 0), &count) ||
+        !dec_nat_storage(out, count, out == a, alloc)) return 0;
+    if (out == a && words) lmmp_copy(out->limbs + words, a->limbs, n);
+    carry = lmmp_shl_(out->limbs + words, out == a ? out->limbs + words : a->limbs, n, bits);
+    if (bits) out->limbs[n + words] = carry;
+    if (words) lmmp_zero(out->limbs, words);
+    out->len = n + words + (carry != 0);
+    return 1;
+}
+
 int dec_nat_cmp(const dec_nat *a, const dec_nat *b) {
     if (a->len != b->len) return a->len > b->len ? 1 : -1;
     if (!a->len) return 0;
@@ -116,6 +165,9 @@ int dec_nat_sub(dec_nat *dst, const dec_nat *a, const dec_nat *b,
     return 1;
 }
 
+/* Keep scratch under the Decimal allocator. LMMP's general product and
+ * division dispatchers can abort on scratch exhaustion; the base cases
+ * below operate entirely on the supplied buffers. */
 int dec_nat_mul(dec_nat *dst, const dec_nat *a, const dec_nat *b,
                 const dec_allocator *alloc) {
     dec_nat tmp;
@@ -234,12 +286,9 @@ fail:
 
 int dec_nat_from_digits(dec_nat *dst, const char *text, size_t len,
                         const dec_allocator *alloc) {
-    size_t i, pos, count, chunk;
-    mp_limb_t value, scale, carry;
+    char reversed[99 * 19];
+    size_t i, pos, chunk, count;
     if (!len) return 0;
-    /* Reject impossible native counts before touching the input span. */
-    count = len / 19 + (len % 19 != 0);
-    if (!dec_nat_count(count)) return 0;
     for (i = 0; i < len; ++i) {
         if (text[i] < '0' || text[i] > '9') return 0;
     }
@@ -248,24 +297,20 @@ int dec_nat_from_digits(dec_nat *dst, const char *text, size_t len,
         --len;
     }
     if (!len) return dec_nat_set_u64(dst, 0);
-    count = len / 19 + (len % 19 != 0);
+    count = (size_t)lmmp_from_decimal_len_(NULL, (mp_size_t)len);
     if (!dec_nat_storage(dst, count, 0, alloc)) return 0;
-    dst->len = 0;
-    chunk = len % 19;
-    if (!chunk) chunk = 19;
-    for (pos = 0; pos < len; chunk = 19) {
-        value = 0;
-        scale = 1;
-        for (i = 0; i < chunk; ++i) {
-            value = value * 10 + (unsigned)(text[pos++] - '0');
-            scale *= 10;
-        }
-        if (!dst->len) dec_nat_set_u64(dst, value);
-        else {
-            carry = lmmp_mul_1_(dst->limbs, dst->limbs, (mp_size_t)dst->len, scale);
-            carry += lmmp_add_1_(dst->limbs, dst->limbs, (mp_size_t)dst->len, value);
-            if (carry) dst->limbs[dst->len++] = carry;
-        }
+    /* LMMP digits are least significant first. Keep each call in the
+     * stack-only conversion range; larger inputs must not grow LMMP's
+     * process-wide powers table or allocate unreportable scratch. */
+    chunk = len <= sizeof(reversed) ? len : sizeof(reversed) - 19 + len % 19;
+    for (i = 0; i < chunk; ++i) reversed[i] = text[chunk - 1 - i];
+    dst->len = (size_t)lmmp_from_decimal_(dst->limbs, reversed, (mp_size_t)chunk);
+    for (pos = chunk; pos < len; pos += 19) {
+        mp_limb_t value = 0, carry;
+        for (i = 0; i < 19; ++i) reversed[i] = text[pos + 18 - i];
+        lmmp_from_decimal_(&value, reversed, 19);
+        carry = dec_nat_mul_add_word(dst, LMMC_DECIMAL_WORD_BASE, value);
+        if (carry) dst->limbs[dst->len++] = carry;
     }
     return 1;
 }
@@ -276,32 +321,28 @@ int dec_nat_to_digits(const dec_nat *a, char **text, size_t *len,
     char *buf;
     size_t cap, n = 0, i;
     mp_limb_t chunk;
-    if (a->len > (SIZE_MAX - 1) / 20) return 0;
-    cap = a->len ? a->len * 20 + 1 : 2;
+    /* LMMP's decimal powers table is used starting at 30 limbs. */
+    enum { stack_limbs = 29 };
+    if (a->len > (SIZE_MAX - 1) / 20 || a->len > UINT64_MAX / LIMB_BITS) return 0;
+    cap = (size_t)lmmp_to_decimal_len_(a->limbs, (mp_size_t)a->len) + 1;
     dec_nat_init(&tmp);
-    if (!dec_nat_copy(&tmp, a, alloc)) return 0;
+    if (a->len > stack_limbs) {
+        if (!dec_nat_copy(&tmp, a, alloc)) return 0;
+        a = &tmp;
+    }
     buf = alloc->allocate(alloc->user, cap);
     if (!buf) {
         dec_nat_free(&tmp, alloc);
         return 0;
     }
-    if (!tmp.len) buf[n++] = '0';
-    while (tmp.len) {
-        chunk = lmmp_div_1_(tmp.limbs, tmp.limbs, (mp_size_t)tmp.len,
-                            UINT64_C(10000000000000000000));
-        dec_nat_normalize(&tmp);
-        if (tmp.len) {
-            for (i = 0; i < 19; ++i) {
-                buf[n++] = (char)('0' + chunk % 10);
-                chunk /= 10;
-            }
-        } else {
-            do {
-                buf[n++] = (char)('0' + chunk % 10);
-                chunk /= 10;
-            } while (chunk);
-        }
+    while (a->len > stack_limbs) {
+        chunk = dec_nat_div_word(&tmp, LMMC_DECIMAL_WORD_BASE);
+        i = (size_t)lmmp_to_decimal_(buf + n, &chunk, 1);
+        memset(buf + n + i, '0', 19 - i);
+        n += 19;
     }
+    if (a->len) n += (size_t)lmmp_to_decimal_(buf + n, a->limbs, (mp_size_t)a->len);
+    else buf[n++] = '0';
     for (i = 0; i < n / 2; ++i) {
         char c = buf[i];
         buf[i] = buf[n - 1 - i];

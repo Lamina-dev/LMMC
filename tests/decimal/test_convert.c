@@ -189,6 +189,10 @@ static int arrays(void) {
     CHECK(equals(a, "-18446744073709551618"));
     CHECK(lmmc_decimal_import_u32_q(a, carry32, 5, 0, UINT32_MAX, &ctx, &status));
     CHECK(equals(a, "340282366920938463463374607431768211456"));
+    CHECK(lmmc_decimal_size_in_base_q(a, 2, NULL, &status) == 129);
+    CHECK(lmmc_decimal_size_in_base_q(a, 4, NULL, &status) == 65);
+    CHECK(lmmc_decimal_size_in_base_q(a, 65536, NULL, &status) == 9);
+    CHECK(lmmc_decimal_size_in_base_q(a, 10, NULL, &status) == 39);
     CHECK(lmmc_decimal_export_u32_q(&u32, &cap32, UINT32_MAX, a, NULL, &status) == 5);
     CHECK(memcmp(u32, carry32, sizeof(carry32)) == 0);
     CHECK(set(a, "-18446744073709551618.00"));
@@ -197,14 +201,19 @@ static int arrays(void) {
     CHECK(lmmc_decimal_export_u32_q(&u32, &cap32, 2, a, NULL, &status) == 65);
     for (i = 0; i < 65; ++i) CHECK(u32[i] == (uint32_t)(i == 1 || i == 64));
     CHECK(lmmc_decimal_size_in_base_q(a, 2, NULL, &status) == 65);
+    CHECK(lmmc_decimal_size_in_base_q(a, 65536, NULL, &status) == 5);
+    CHECK(lmmc_decimal_size_in_base_q(a, 10, NULL, &status) == 20);
     CHECK(lmmc_decimal_import_u32_q(a, u32, 65, 1, 2, &ctx, &status));
     CHECK(equals(a, "-18446744073709551618"));
     CHECK(set(a, "-0e-100000"));
+    CHECK(lmmc_decimal_size_in_base_q(a, 10, NULL, &status) == 1);
     CHECK(lmmc_decimal_export_u16_q(&u16, &cap16, 10, a, NULL, &status) == 1);
     CHECK(u16[0] == 0);
     CHECK(lmmc_decimal_import_u16_q(a, u16, 1, 1, 10, &ctx, &status));
     CHECK(equals(a, "-0"));
     CHECK(lmmc_decimal_size_in_base_q(a, 2, NULL, &status) == 1);
+    CHECK(set(a, "1e1000000000"));
+    CHECK(lmmc_decimal_size_in_base_q(a, 10, NULL, &status) == 1000000001);
     CHECK(set(a, "1e20"));
     n = lmmc_decimal_export_u32_q(&u32, &cap32, 10, a, NULL, &status);
     CHECK(n == 21 && u32[20] == 1);
@@ -425,6 +434,7 @@ static int failures(void) {
             lmmc_decimal_t *a = lmmc_decimal_new(op < 2 ? &alloc : NULL, &status);
             CHECK(a && lmmc_decimal_context_init(&ctx, 200));
             CHECK(set(a, op < 2 ? "-7.00" : "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"));
+            if (op == 6) CHECK(set(a, "-123456789e100"));
             for (i = 0; i < 200; ++i) input16[i] = (uint16_t)(input32[i] = 9);
             if (op == 3 || op == 5) {
                 cap = 2;
@@ -445,7 +455,10 @@ static int failures(void) {
             else n = lmmc_decimal_size_in_base_q(a, 2, &alloc, &status);
             heap.fail_at = 0;
             success = op < 2 ? ret : n != SIZE_MAX;
-            if (success) CHECK(status == 0 && heap.calls < fail);
+            if (success) {
+                CHECK(status == 0 && heap.calls < fail);
+                if (op == 6) CHECK(n == 360);
+            }
             else {
                 CHECK(status == LMMC_DECIMAL_MALLOC_ERROR && heap.live == live);
                 if (op < 2) CHECK(equals(a, "-7.00"));

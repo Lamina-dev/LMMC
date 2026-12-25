@@ -9,38 +9,6 @@ _Static_assert(sizeof(double) == sizeof(uint64_t) && FLT_RADIX == 2 &&
                DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 && DBL_MIN_EXP == -1021,
                "The native real ABI requires IEEE 754 binary64");
 
-static int shift_left(dec_nat *out, const dec_nat *a, unsigned shift,
-                      const dec_allocator *allocator) {
-    size_t n = a->len, words = shift / 64, count;
-    unsigned bits = shift % 64;
-    mp_limb_t carry = 0;
-    if (!n) return dec_nat_set_u64(out, 0);
-    if (!shift) return dec_nat_copy(out, a, allocator);
-    if (n > SIZE_MAX - words || n + words > SIZE_MAX - (bits != 0)) return 0;
-    count = n + words + (bits != 0);
-    if (!dec_nat_reserve(out, count, allocator)) return 0;
-    memmove(out->limbs + words, a->limbs, n * sizeof(*a->limbs));
-    if (bits) {
-        carry = lmmp_shl_(out->limbs + words, out->limbs + words, (mp_size_t)n, bits);
-        out->limbs[n + words] = carry;
-    }
-    if (words) memset(out->limbs, 0, words * sizeof(*out->limbs));
-    out->len = n + words + (carry != 0);
-    return 1;
-}
-
-static int bit_length(const dec_nat *a, size_t *length) {
-    unsigned high;
-    if (!a->len) {
-        *length = 0;
-        return 1;
-    }
-    if (a->len - 1 > (SIZE_MAX - 64) / 64) return 0;
-    high = (unsigned)lmmp_limb_bits_(a->limbs[a->len - 1]);
-    *length = (a->len - 1) * 64 + high;
-    return 1;
-}
-
 int lmmc_decimal_import_binary64_q(lmmc_decimal_t *out, double value,
                                    uint32_t *status) {
     uint64_t bits, mantissa;
@@ -69,7 +37,7 @@ int lmmc_decimal_import_binary64_q(lmmc_decimal_t *out, double value,
         exponent += (int)zeros;
         dec_nat_set_u64(&tmp.coefficient, mantissa);
         if (exponent >= 0) {
-            if (!shift_left(&tmp.coefficient, &tmp.coefficient,
+            if (!dec_nat_shl(&tmp.coefficient, &tmp.coefficient,
                             (unsigned)exponent, &tmp.allocator)) goto done;
         } else {
             if (!dec_nat_pow_u32(&power, 5, (unsigned)-exponent, &tmp.allocator) ||
@@ -138,25 +106,25 @@ int lmmc_decimal_export_binary64_q(const lmmc_decimal_t *value, double *out,
             !dec_nat_mul_pow10(&d, &d, UINT64_C(0) - (uint64_t)value->exponent,
                                allocator)) goto allocation_failure;
     }
-    if (!bit_length(&n, &nbits) || !bit_length(&d, &dbits)) goto allocation_failure;
+    if (!dec_nat_bits(&n, &nbits) || !dec_nat_bits(&d, &dbits)) goto allocation_failure;
     if (nbits >= dbits) {
         distance = nbits - dbits;
         if (distance > 1025) goto overflow;
         exponent = (int)distance;
-        if (!shift_left(&scaled, &d, (unsigned)exponent, allocator)) goto allocation_failure;
+        if (!dec_nat_shl(&scaled, &d, (unsigned)exponent, allocator)) goto allocation_failure;
         comparison = dec_nat_cmp(&n, &scaled);
     } else {
         distance = dbits - nbits;
         if (distance > 1076) goto underflow;
         exponent = -(int)distance;
-        if (!shift_left(&scaled, &n, (unsigned)-exponent, allocator)) goto allocation_failure;
+        if (!dec_nat_shl(&scaled, &n, (unsigned)-exponent, allocator)) goto allocation_failure;
         comparison = dec_nat_cmp(&scaled, &d);
     }
     if (comparison < 0) --exponent;
     scale = exponent < -1022 ? 1074 : 52 - exponent;
     if (scale >= 0) {
-        if (!shift_left(&n, &n, (unsigned)scale, allocator)) goto allocation_failure;
-    } else if (!shift_left(&d, &d, (unsigned)-scale, allocator)) goto allocation_failure;
+        if (!dec_nat_shl(&n, &n, (unsigned)scale, allocator)) goto allocation_failure;
+    } else if (!dec_nat_shl(&d, &d, (unsigned)-scale, allocator)) goto allocation_failure;
     if (!dec_nat_divmod(&quotient, &remainder, &n, &d, allocator)) goto allocation_failure;
     significand = quotient.len ? quotient.limbs[0] : 0;
     if (remainder.len) {
