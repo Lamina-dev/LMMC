@@ -554,6 +554,49 @@ static int stagnation_and_newton(void) {
         CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 0), "0"));
         lmmc_numeric_ode_solution_delete(result.solution);
         destroy(&f);
+
+        init(&f, (lmmc_numeric_ode_method_t)method, 6);
+        f.problem.equation = CONSTANT;
+        f.request.dimension = 2;
+        f.request.time_count = 2;
+        f.state[0] = f.zero;
+        set(f.initial, "1e6");
+        set(f.step, "0.1");
+        set(f.tolerance, "0.001");
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.stop == LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT && result.accepted_steps == 0);
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 0), "0"));
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 1), "1e6"));
+        lmmc_numeric_ode_solution_delete(result.solution);
+        set(f.initial, "1");
+        f.problem.equation = EXPONENTIAL;
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.samples == 2);
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 0), "0"));
+        CHECK(compare(lmmc_numeric_ode_last_value(result.solution, 1), f.initial) > 0);
+        lmmc_numeric_ode_solution_delete(result.solution);
+        destroy(&f);
+
+        init(&f, (lmmc_numeric_ode_method_t)method, 6);
+        f.problem.equation = CONSTANT;
+        set(f.initial, "0");
+        set(f.zero, "100000");
+        set(f.times[3], "100010");
+        set(f.step, "0.7");
+        set(f.tolerance, "0.001");
+        f.request.times = f.grid + 3;
+        f.request.time_count = 1;
+        f.request.options.maximum_steps = 15;
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.accepted_steps == 15);
+        CHECK(equal(lmmc_numeric_ode_last_time(result.solution), "100010"));
+        {
+            lmmc_decimal_t *expected = number("10");
+            CHECK(close_to(lmmc_numeric_ode_last_value(result.solution, 0), expected, "0.001"));
+            lmmc_decimal_delete(expected);
+        }
+        lmmc_numeric_ode_solution_delete(result.solution);
+        destroy(&f);
     }
     {
         struct fixture f;

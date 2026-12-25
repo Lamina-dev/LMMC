@@ -43,8 +43,23 @@ typedef struct lmmc_numeric_ode_options {
  * Tolerances are nonnegative. Adaptive methods require a positive tolerance.
  * maximum_steps bounds attempted steps, including rejected attempts.
  * Requested times follow one monotone direction from initial_time; repeats
- * and an empty grid are allowed. The solver copies inputs and clips steps at
- * every requested sample, preserving the last accepted state on interruption. */
+ * and an empty grid are allowed. By default steps clip to each sample; with
+ * dense_output only the final time clips steps. Interior samples and events
+ * use cubic Hermite interpolation (linear for both Euler methods).
+ * The event callback writes one continuous scalar. A nonzero event_direction
+ * selects rising (+1) or falling (-1) zeros along the integration direction.
+ * Zero direction includes isolated touches. Shared step boundaries use both
+ * sides for direction (the next accepted step may be needed); initial and
+ * final zeros use one-sided signs. A terminal event stops at the first
+ * matching hit in traversal order and returns OK with stop ODE_EVENT.
+ * With events, dense interpolation needs up to two extra RHS evaluations
+ * per accepted step. Each full scan probes 16 subintervals, refining sign
+ * changes and sampled extrema with O(precision) evaluations per candidate.
+ * Detection is numerical, not exhaustive: limit maximum_step to resolve
+ * clusters and oscillations. Interpolation and roundoff can obscure zeros
+ * or make a close approach indistinguishable from a touch.
+ * Time and stage coordinates may carry extra digits to retain step offsets.
+ * A nonzero net increment lost in any state component stops with ROUNDOFF_LIMIT. */
 typedef struct lmmc_numeric_ode_request {
     lmmc_numeric_ode_method_t method;
     size_t dimension;
@@ -57,6 +72,10 @@ typedef struct lmmc_numeric_ode_request {
     lmmc_numeric_ode_callback_t jacobian;
     lmmc_numeric_ode_callback_t time_derivative;
     void *user;
+    int dense_output;
+    lmmc_numeric_ode_callback_t event;
+    int event_direction;
+    int terminal;
 } lmmc_numeric_ode_request_t;
 
 typedef enum lmmc_numeric_ode_stop {
@@ -65,7 +84,10 @@ typedef enum lmmc_numeric_ode_stop {
     LMMC_NUMERIC_ODE_STEP_SIZE_LIMIT,
     LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT,
     LMMC_NUMERIC_ODE_NEWTON_LIMIT,
-    LMMC_NUMERIC_ODE_EXECUTION_FAILURE
+    LMMC_NUMERIC_ODE_EXECUTION_FAILURE,
+    LMMC_NUMERIC_ODE_SINGULAR_JACOBIAN,
+    LMMC_NUMERIC_ODE_STAGNATION,
+    LMMC_NUMERIC_ODE_EVENT
 } lmmc_numeric_ode_stop_t;
 
 typedef struct lmmc_numeric_ode_solution lmmc_numeric_ode_solution_t;
@@ -74,7 +96,10 @@ typedef struct lmmc_numeric_ode_solution lmmc_numeric_ode_solution_t;
  * initialization. It contains complete requested samples and the last accepted
  * state. NONCONVERGENCE distinguishes numerical stopping from execution errors.
  * status accumulates working Decimal conditions; local error estimates control
- * adaptive steps and provide no certified global solution-error bound. */
+ * adaptive steps and provide no certified global solution-error bound.
+ * local_error_norm borrows the last attempted step's weighted RMS estimate
+ * from solution, or is NULL without a finite comparison. A value above one
+ * means that candidate was rejected. */
 typedef struct lmmc_numeric_ode_result {
     lmmc_numeric_code_t code;
     uint32_t status;
@@ -87,6 +112,9 @@ typedef struct lmmc_numeric_ode_result {
     size_t jacobian_evaluations;
     size_t time_derivative_evaluations;
     lmmc_numeric_ode_solution_t *solution;
+    const lmmc_decimal_t *local_error_norm;
+    size_t events;
+    size_t event_evaluations;
 } lmmc_numeric_ode_result_t;
 
 LMMC_NUMERIC_API lmmc_numeric_ode_result_t lmmc_numeric_ode_solve_q(
@@ -98,6 +126,10 @@ LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_sample_time(
     const lmmc_numeric_ode_solution_t *solution, size_t sample);
 LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_sample_value(
     const lmmc_numeric_ode_solution_t *solution, size_t sample, size_t component);
+LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_event_time(
+    const lmmc_numeric_ode_solution_t *solution, size_t event);
+LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_event_value(
+    const lmmc_numeric_ode_solution_t *solution, size_t event, size_t component);
 LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_last_time(
     const lmmc_numeric_ode_solution_t *solution);
 LMMC_NUMERIC_API const lmmc_decimal_t *lmmc_numeric_ode_last_value(

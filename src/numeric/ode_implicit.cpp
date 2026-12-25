@@ -7,9 +7,11 @@ bool factor_matrix(Arithmetic &a, LinearSystem &lu, Values &matrix,
                    const Values &jacobian, std::size_t n, const D *negative_scale,
                    const D *one) {
     for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = 0; j < n; ++j)
-            a.multiply(matrix[i * n + j], negative_scale, jacobian[i * n + j]);
-        a.add(matrix[i * n + i], matrix[i * n + i], one);
+        for (std::size_t j = 0; j < n; ++j) {
+            const auto k = i * n + j;
+            if (i == j) a.fma(matrix[k], negative_scale, jacobian[k], one);
+            else a.multiply(matrix[k], negative_scale, jacobian[k]);
+        }
     }
     return lu.factor(matrix);
 }
@@ -63,28 +65,28 @@ public:
         }
     }
 
-    bool advance(const D *time, const Values &state, const D *step,
-                 const D *end, Values &next, Values &error) override {
+    const Values *initial_rhs() const override { return trapezoidal_ ? &initial_f_ : nullptr; }
+
+    lmmc_numeric_ode_stop_t advance(const D *time, const Values &state, const D *step,
+                                    const D *end, Values &next, Values &error) override {
         a_.multiply(scale(), step, gamma());
+        if (Arithmetic::zero(scale())) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
         if (!sdirk_) {
             base_.copy(state, a_);
             if (trapezoidal_) {
                 p_.rhs(time, state, initial_f_);
                 for (std::size_t i = 0; i < n_; ++i)
-                    a_.fma(base_[i], scale(), initial_f_[i], state[i]);
+                    if (!Arithmetic::zero(initial_f_[i])) a_.fma(base_[i], scale(), initial_f_[i], state[i]);
             }
-            if (!solve_stage(end, state)) return false;
+            const auto stop = solve_stage(end, state, next);
+            if (stop != LMMC_NUMERIC_ODE_COMPLETE) return stop;
             next.copy(stage_, a_);
-            bool changed = false, increment = false;
             for (std::size_t i = 0; i < n_; ++i) {
                 if (trapezoidal_) a_.add(tmp(), f_[i], initial_f_[i]);
                 else a_.copy(tmp(), f_[i]);
-                a_.multiply(tmp(), scale(), tmp());
-                increment = increment || !Arithmetic::zero(tmp());
-                changed = changed || a_.compare(next[i], state[i]) != 0;
+                p_.check_increment(state[i], next[i], tmp());
             }
-            if (!changed && increment) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
-            return true;
+            return LMMC_NUMERIC_ODE_COMPLETE;
         }
 
         for (std::size_t stage = 0; stage < 5; ++stage) {
@@ -92,16 +94,16 @@ public:
                 a_.integer(tmp(), 0);
                 for (std::size_t j = 0; j < stage; ++j)
                     a_.fma(tmp(), tableau_[stage * 5 + j], k_[j][i], tmp());
-                a_.add(base_[i], state[i], tmp());
+                p_.update(base_[i], state[i], tmp());
             }
             if (stage == 4) a_.copy(stage_time(), end);
-            else a_.fma(stage_time(), nodes_[stage], step, time);
-            if (!solve_stage(stage_time(), state)) return false;
+            else p_.aligned(time, step, nodes_[stage]).fma(stage_time(), nodes_[stage], step, time);
+            const auto stop = solve_stage(stage_time(), state, next);
+            if (stop != LMMC_NUMERIC_ODE_COMPLETE) return stop;
             for (std::size_t i = 0; i < n_; ++i)
                 a_.multiply(k_[stage][i], step, f_[i]);
         }
         next.copy(stage_, a_);
-        bool changed = false, increment = false;
         for (std::size_t i = 0; i < n_; ++i) {
             a_.integer(tmp(), 0);
             a_.integer(residual_[i], 0);
@@ -110,15 +112,14 @@ public:
                 if (!Arithmetic::zero(weights_[j]))
                     a_.fma(residual_[i], weights_[j], k_[j][i], residual_[i]);
             }
-            increment = increment || !Arithmetic::zero(tmp());
-            changed = changed || a_.compare(next[i], state[i]) != 0;
+            p_.check_increment(state[i], next[i], tmp());
         }
-        if (!changed && increment) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
         // Stiff error smoothing uses the endpoint Jacobian, not a stale stage LU.
         p_.jacobian(end, next, f_, jacobian_);
-        if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, negative_scale(), one())) return false;
+        if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, negative_scale(), one()))
+            return LMMC_NUMERIC_ODE_SINGULAR_JACOBIAN;
         lu_.solve(residual_, error);
-        return true;
+        return LMMC_NUMERIC_ODE_COMPLETE;
     }
 
 private:
@@ -133,7 +134,7 @@ private:
     D *negative_scale() { return scalars_[8]; }
     D *updated() { return scalars_[9]; }
 
-    bool solve_stage(const D *time, const Values &old_state) {
+    lmmc_numeric_ode_stop_t solve_stage(const D *time, const Values &old_state, Values &checkpoint) {
         stage_.copy(base_, a_);
         a_.negate(negative_scale(), scale());
         bool stalled = false;
@@ -145,7 +146,7 @@ private:
                 a_.fma(residual_[i], negative_scale(), f_[i], residual_[i]);
                 zero = zero && Arithmetic::zero(residual_[i]);
             }
-            if (zero) return true;
+            if (zero) return LMMC_NUMERIC_ODE_COMPLETE;
             if (iterations != 0) {
                 const bool residual_finite = p_.norm(residual_norm(), residual_, old_state, stage_);
                 const bool correction_finite = p_.norm(correction_norm(), correction_, old_state, stage_);
@@ -153,19 +154,27 @@ private:
                 const auto *threshold = stalled ? one() : eta();
                 if (residual_finite && correction_finite &&
                     a_.compare(residual_norm(), threshold) <= 0 &&
-                    a_.compare(correction_norm(), threshold) <= 0) return true;
+                    a_.compare(correction_norm(), threshold) <= 0) return LMMC_NUMERIC_ODE_COMPLETE;
                 if (stalled) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
             }
-            if (iterations == p_.request.options.maximum_newton_iterations) return false;
+            if (iterations == p_.request.options.maximum_newton_iterations) return LMMC_NUMERIC_ODE_NEWTON_LIMIT;
             p_.jacobian(time, stage_, f_, jacobian_);
-            if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, negative_scale(), one())) return false;
+            if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, negative_scale(), one()))
+                return LMMC_NUMERIC_ODE_SINGULAR_JACOBIAN;
             lu_.solve(residual_, correction_);
+            // Detect periodic Newton iterates without retaining the full history.
+            if (!iterations || (iterations >= 2 && !(iterations & (iterations - 1))))
+                checkpoint.copy(stage_, a_);
             stalled = true;
+            bool cycle = iterations != 0;
             for (std::size_t i = 0; i < n_; ++i) {
-                a_.subtract(updated(), stage_[i], correction_[i]);
+                if (Arithmetic::zero(correction_[i])) a_.copy(updated(), stage_[i]);
+                else a_.subtract(updated(), stage_[i], correction_[i]);
+                if (cycle && a_.compare(updated(), checkpoint[i])) cycle = false;
                 stalled = (a_.compare(updated(), stage_[i]) == 0) && stalled;
                 a_.copy(stage_[i], updated());
             }
+            if (cycle && !stalled) return LMMC_NUMERIC_ODE_STAGNATION;
         }
     }
 
@@ -227,15 +236,17 @@ public:
         a_.rational(c3(), 169, 192);
     }
 
-    bool advance(const D *time, const Values &state, const D *step,
-                 const D *, Values &next, Values &error) override {
+    lmmc_numeric_ode_stop_t advance(const D *time, const Values &state, const D *step,
+                                    const D *, Values &next, Values &error) override {
         p_.rhs(time, state, f_);
         p_.jacobian(time, state, f_, jacobian_);
         p_.time_derivative(time, state, f_, ft_);
         a_.multiply(scale(), step, gamma());
+        if (Arithmetic::zero(scale())) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
         a_.multiply(time_scale(), step, scale());
         a_.negate(tmp2(), scale());
-        if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, tmp2(), one())) return false;
+        if (!factor_matrix(a_, lu_, matrix_, jacobian_, n_, tmp2(), one()))
+            return LMMC_NUMERIC_ODE_SINGULAR_JACOBIAN;
         for (std::size_t stage = 0; stage < 4; ++stage) {
             // A4=A3: the last two stages share the RHS, but not their coupling.
             if (stage == 1 || stage == 2) {
@@ -243,9 +254,10 @@ public:
                     a_.multiply(tmp(), coefficients_[stage == 1 ? 0 : 1], k_[0][i]);
                     if (stage == 2)
                         a_.fma(tmp(), coefficients_[2], k_[1][i], tmp());
-                    a_.add(stage_[i], state[i], tmp());
+                    p_.update(stage_[i], state[i], tmp());
                 }
-                a_.fma(stage_time(), stage == 1 ? c2() : c3(), step, time);
+                const auto *node = stage == 1 ? c2() : c3();
+                p_.aligned(time, step, node).fma(stage_time(), node, step, time);
                 p_.rhs(stage_time(), stage_, f_);
             }
             a_.multiply(tmp2(), time_scale(), coefficients_[17 + stage]);
@@ -261,7 +273,6 @@ public:
             }
             lu_.solve(rhs_, k_[stage]);
         }
-        bool changed = false, increment = false;
         for (std::size_t i = 0; i < n_; ++i) {
             a_.integer(tmp(), 0);
             a_.integer(error[i], 0);
@@ -269,12 +280,10 @@ public:
                 a_.fma(tmp(), coefficients_[9 + stage], k_[stage][i], tmp());
                 a_.fma(error[i], coefficients_[13 + stage], k_[stage][i], error[i]);
             }
-            a_.add(next[i], state[i], tmp());
-            increment = increment || !Arithmetic::zero(tmp());
-            changed = changed || a_.compare(next[i], state[i]) != 0;
+            p_.update(next[i], state[i], tmp());
+            p_.check_increment(state[i], next[i], tmp());
         }
-        if (!changed && increment) throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
-        return true;
+        return LMMC_NUMERIC_ODE_COMPLETE;
     }
 
 private:

@@ -16,21 +16,21 @@ public:
                   problem.request.method == LMMC_NUMERIC_ODE_RK4 ? 4 : 6),
           adaptive_(problem.request.method == LMMC_NUMERIC_ODE_CASH_KARP),
           coefficients_(arithmetic_, stages_ * (stages_ - 1) / 2), nodes_(arithmetic_, stages_),
-          weights_(arithmetic_, stages_), errors_(arithmetic_, adaptive_ ? stages_ : 0),
+          weights_(arithmetic_, stages_ == 1 ? 0 : stages_ + 1), errors_(arithmetic_, adaptive_ ? stages_ : 0),
           derivatives_(Allocator<Values>(arithmetic_.context().allocator)),
           stage_(arithmetic_, stages_ == 1 ? 0 : problem.dimension()), time_(arithmetic_.make()),
-          sum_(arithmetic_.make()), increment_(arithmetic_.make()) {
+          sum_(arithmetic_.make()) {
         derivatives_.reserve(stages_);
         for (std::size_t i = 0; i < stages_; ++i)
             derivatives_.emplace_back(arithmetic_, problem.dimension());
 
         if (stages_ == 1) {
             arithmetic_.integer(nodes_[0], 0);
-            arithmetic_.integer(weights_[0], 1);
         } else if (stages_ == 4) {
+            arithmetic_.integer(weights_[stages_], 6);
             for (std::size_t i = 0; i < 4; ++i) {
                 arithmetic_.rational(nodes_[i], i == 0 ? 0 : i == 3 ? 2 : 1, 2);
-                arithmetic_.rational(weights_[i], i == 0 || i == 3 ? 1 : 2, 6);
+                arithmetic_.integer(weights_[i], i == 0 || i == 3 ? 1 : 2);
                 for (std::size_t j = 0; j < i; ++j)
                     arithmetic_.rational(coefficients_[i * (i - 1) / 2 + j],
                         j + 1 == i ? 1 : 0, i == 3 ? 1 : 2);
@@ -52,13 +52,13 @@ public:
                 {18575, 48384}, {13525, 55296}, {277, 14336}, {1, 4}};
             static constexpr fraction fifth[] = {{37, 378}, {0, 1},
                 {250, 621}, {125, 594}, {0, 1}, {512, 1771}};
+            constexpr std::int64_t denominator = 97929216;
+            arithmetic_.integer(weights_[stages_], denominator);
             for (std::size_t i = 0; i < 6; ++i) {
                 arithmetic_.rational(nodes_[i], nodes[i].numerator, nodes[i].denominator);
-                arithmetic_.rational(weights_[i], fifth[i].numerator, fifth[i].denominator);
-                arithmetic_.rational(errors_[i],
-                    fifth[i].numerator * fourth[i].denominator -
-                        fourth[i].numerator * fifth[i].denominator,
-                    fifth[i].denominator * fourth[i].denominator);
+                arithmetic_.integer(weights_[i], fifth[i].numerator * (denominator / fifth[i].denominator));
+                arithmetic_.integer(errors_[i], fifth[i].numerator * (denominator / fifth[i].denominator) -
+                    fourth[i].numerator * (denominator / fourth[i].denominator));
                 for (std::size_t j = 0; j < i; ++j)
                     arithmetic_.rational(coefficients_[i * (i - 1) / 2 + j],
                         coefficients[i][j].numerator, coefficients[i][j].denominator);
@@ -66,8 +66,10 @@ public:
         }
     }
 
-    bool advance(const D *time, const Values &state, const D *step,
-                 const D *end, Values &next, Values &error) override {
+    const Values *initial_rhs() const override { return &derivatives_[0]; }
+
+    lmmc_numeric_ode_stop_t advance(const D *time, const Values &state, const D *step,
+                                    const D *end, Values &next, Values &error) override {
         problem_.rhs(time, state, derivatives_[0]);
         for (std::size_t i = 1; i < stages_; ++i) {
             for (std::size_t component = 0; component < state.size(); ++component) {
@@ -78,38 +80,42 @@ public:
                         arithmetic_.fma(sum_.get(), coefficient,
                             derivatives_[j][component], sum_.get());
                 }
-                arithmetic_.fma(stage_[component], step, sum_.get(), state[component]);
+                problem_.update(stage_[component], state[component], sum_.get(), step);
             }
             // The clipped endpoint may have more digits than working precision.
             const bool endpoint = (stages_ == 4 && i == 3) || (stages_ == 6 && i == 4);
-            if (!endpoint) arithmetic_.fma(time_.get(), nodes_[i], step, time);
+            if (!endpoint) problem_.aligned(time, step, nodes_[i]).fma(time_.get(), nodes_[i], step, time);
             problem_.rhs(endpoint ? end : time_.get(), stage_, derivatives_[i]);
         }
 
-        bool changed = false;
-        bool nonzero_increment = false;
         for (std::size_t component = 0; component < state.size(); ++component) {
-            arithmetic_.integer(sum_.get(), 0);
-            for (std::size_t i = 0; i < stages_; ++i) {
-                if (!Arithmetic::zero(weights_[i]))
-                    arithmetic_.fma(sum_.get(), weights_[i], derivatives_[i][component], sum_.get());
+            if (stages_ == 1) {
+                arithmetic_.round(sum_.get(), derivatives_[0][component]);
+            } else {
+                // Separately rounded weights can turn exact cancellation into
+                // an apparent lost update. Divide only after summing the numerators.
+                arithmetic_.integer(sum_.get(), 0);
+                for (std::size_t i = 0; i < stages_; ++i) {
+                    const D *slope = derivatives_[i][component];
+                    if (!Arithmetic::zero(weights_[i]) && !Arithmetic::zero(slope))
+                        problem_.aligned(sum_.get(), slope, weights_[i]).fma(sum_.get(), weights_[i], slope, sum_.get());
+                }
+                arithmetic_.divide(sum_.get(), sum_.get(), weights_[stages_]);
             }
-            arithmetic_.multiply(increment_.get(), step, sum_.get());
-            nonzero_increment |= !Arithmetic::zero(increment_.get());
-            arithmetic_.add(next[component], state[component], increment_.get());
-            changed |= arithmetic_.compare(next[component], state[component]) != 0;
+            problem_.update(next[component], state[component], sum_.get(), step);
+            problem_.check_increment(state[component], next[component], sum_.get());
             if (adaptive_) {
                 arithmetic_.integer(sum_.get(), 0);
                 for (std::size_t i = 0; i < stages_; ++i) {
-                    if (!Arithmetic::zero(errors_[i]))
-                        arithmetic_.fma(sum_.get(), errors_[i], derivatives_[i][component], sum_.get());
+                    const auto *slope = derivatives_[i][component];
+                    if (!Arithmetic::zero(errors_[i]) && !Arithmetic::zero(slope))
+                        problem_.aligned(sum_.get(), slope, errors_[i]).fma(sum_.get(), errors_[i], slope, sum_.get());
                 }
+                arithmetic_.divide(sum_.get(), sum_.get(), weights_[stages_]);
                 arithmetic_.multiply(error[component], step, sum_.get());
             }
         }
-        if (!changed && nonzero_increment)
-            throw Stopped{LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT};
-        return true;
+        return LMMC_NUMERIC_ODE_COMPLETE;
     }
 
 private:
@@ -125,7 +131,6 @@ private:
     Values stage_;
     Decimal time_;
     Decimal sum_;
-    Decimal increment_;
 };
 
 } // namespace

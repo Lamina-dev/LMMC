@@ -12,6 +12,8 @@ lmmc_numeric_ode_solve_q
 lmmc_numeric_ode_solution_delete
 lmmc_numeric_ode_sample_time
 lmmc_numeric_ode_sample_value
+lmmc_numeric_ode_event_time
+lmmc_numeric_ode_event_value
 lmmc_numeric_ode_last_time
 lmmc_numeric_ode_last_value
 lmmc_numeric_root_q
@@ -61,5 +63,7 @@ lmmc_numeric_pinv_q
 lmmc_numeric_effective_rank_q
 lmmc_numeric_eigen_q
 lmmc_numeric_eigen_result_clear
+lmmc_numeric_qz_q
+lmmc_numeric_qz_result_clear
 lmmc_numeric_iterative_q
 lmmc_numeric_iterative_result_clear

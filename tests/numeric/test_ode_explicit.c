@@ -146,6 +146,71 @@ static const char *const exponential[] = {
     "2.718281828459045235360287471352662497757247093699959574966968"
 };
 
+static lmmc_numeric_code_t second_component(const lmmc_decimal_t *time,
+    const lmmc_decimal_t *const *state, lmmc_decimal_t *const *output,
+    size_t dimension, void *user, const lmmc_numeric_context_t *context) {
+    uint32_t status = 0;
+    (void)time; (void)user; (void)context;
+    if (dimension != 2) return LMMC_NUMERIC_INVALID_ARGUMENT;
+    return lmmc_decimal_copy_q(output[0], state[1], &status) ? LMMC_NUMERIC_OK : LMMC_NUMERIC_ALLOCATION_FAILURE;
+}
+
+static lmmc_numeric_code_t component_product(const lmmc_decimal_t *time,
+    const lmmc_decimal_t *const *state, lmmc_decimal_t *const *output,
+    size_t dimension, void *user, const lmmc_numeric_context_t *context) {
+    uint32_t status = 0;
+    (void)time; (void)user;
+    if (dimension != 2) return LMMC_NUMERIC_INVALID_ARGUMENT;
+    return lmmc_decimal_multiply_q(output[0], state[0], state[1], &context->decimal, &status)
+        ? LMMC_NUMERIC_OK : LMMC_NUMERIC_ALLOCATION_FAILURE;
+}
+
+static int dense_events(void) {
+    fixture f;
+    const char *times[] = {"0", "0.25", "0.25", "0.75", "1"};
+    lmmc_numeric_ode_result_t result;
+    init(&f, LMMC_NUMERIC_ODE_CASH_KARP, 30, "1");
+    f.equation = 2;
+    f.request.dimension = 2;
+    f.state[1] = own(&f, "-1");
+    grid(&f, times, 5);
+    f.request.options.maximum_steps = 1;
+    f.request.dense_output = 1;
+    f.request.event = second_component;
+    f.request.event_direction = 1;
+    f.request.terminal = 1;
+    result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && result.stop == LMMC_NUMERIC_ODE_EVENT);
+    CHECK(result.accepted_steps == 1 && result.samples == 3 && result.events == 1);
+    CHECK(equal(lmmc_numeric_ode_sample_value(result.solution, 2, 1), "-0.5"));
+    CHECK(equal(lmmc_numeric_ode_event_time(result.solution, 0), "0.5"));
+    CHECK(equal(lmmc_numeric_ode_event_value(result.solution, 0, 0), "1.5"));
+    CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 1), "0"));
+    CHECK(!lmmc_numeric_ode_event_time(result.solution, 1));
+    CHECK(!lmmc_numeric_ode_event_value(result.solution, 0, 2));
+    lmmc_numeric_ode_solution_delete(result.solution);
+    f.request.event_direction = -1;
+    result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && result.events == 0 && result.samples == 5);
+    CHECK(equal(lmmc_numeric_ode_last_time(result.solution), "1"));
+    lmmc_numeric_ode_solution_delete(result.solution);
+    f.state[0] = own(&f, "-0.25");
+    f.request.event = component_product;
+    f.request.event_direction = 1;
+    result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && result.stop == LMMC_NUMERIC_ODE_EVENT);
+    CHECK(result.events == 1 && result.samples == 3 && equal(lmmc_numeric_ode_last_time(result.solution), "0.5"));
+    lmmc_numeric_ode_solution_delete(result.solution);
+    f.request.event_direction = -1;
+    result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && result.stop == LMMC_NUMERIC_ODE_EVENT);
+    CHECK(result.events == 1 && result.samples == 3 && equal(lmmc_numeric_ode_last_time(result.solution), "0.25"));
+    CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 1), "-0.5"));
+    lmmc_numeric_ode_solution_delete(result.solution);
+    clear(&f);
+    return 1;
+}
+
 static int sampled_grids(void) {
     static const int precision[] = {15, 60};
     static const char *const times[] = {"0", "0.25", "0.5", "0.75", "1"};
@@ -234,6 +299,7 @@ static int adaptive_refinement(void) {
         grid(&f, times, 4);
         result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && result.samples == 4);
+        CHECK(result.local_error_norm && compare(result.local_error_norm, f.state[0]) <= 0);
         for (j = 0; j < 4; ++j)
             CHECK(near(lmmc_numeric_ode_sample_value(result.solution, j, 0), exponential[j + 1],
                 i == 0 ? "1e-5" : "1e-9"));
@@ -247,6 +313,20 @@ static int adaptive_refinement(void) {
     CHECK(compare(scaled, errors[0]) < 0);
     lmmc_decimal_delete(errors[0]); lmmc_decimal_delete(errors[1]);
     lmmc_decimal_delete(hundred); lmmc_decimal_delete(scaled);
+    init(&f, LMMC_NUMERIC_ODE_CASH_KARP, 15, "1");
+    f.context.decimal.emax = 15;
+    f.request.options.absolute_tolerance = own(&f, "1e-14");
+    f.request.options.minimum_step = f.request.options.initial_step;
+    grid(&f, times + 3, 1);
+    {
+        lmmc_numeric_ode_result_t result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_ODE_STEP_SIZE_LIMIT);
+        CHECK(!result.accepted_steps && result.rejected_steps == 1);
+        CHECK(result.local_error_norm && compare(result.local_error_norm, f.state[0]) > 0);
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 0), "1"));
+        lmmc_numeric_ode_solution_delete(result.solution);
+    }
+    clear(&f);
     return 1;
 }
 
@@ -346,6 +426,31 @@ static int interruptions(void) {
     return 1;
 }
 
+static int translated_times(void) {
+    static const char *const forward[] = {"100010"}, *const backward[] = {"100000"};
+    size_t m, reverse;
+    for (m = 0; m < 3; ++m) for (reverse = 0; reverse < 2; ++reverse) {
+        fixture f;
+        lmmc_numeric_ode_result_t result;
+        init(&f, (lmmc_numeric_ode_method_t)m, 6, "0.7");
+        f.equation = 2;
+        f.state[0] = own(&f, "0");
+        f.request.initial_time = own(&f, reverse ? "100010" : "100000");
+        f.request.options.absolute_tolerance = own(&f, "0.0001");
+        f.request.options.maximum_steps = 15;
+        grid(&f, reverse ? backward : forward, 1);
+        f.endpoint = own(&f, reverse ? (m == 0 ? "100009.3" : m == 1 ? "100009.65" : "100009.86")
+                                    : (m == 0 ? "100000.7" : m == 1 ? "100000.35" : "100000.14"));
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.accepted_steps == 15 && f.saw_endpoint);
+        CHECK(compare(lmmc_numeric_ode_last_time(result.solution), f.times[0]) == 0);
+        CHECK(near(lmmc_numeric_ode_last_value(result.solution, 0), reverse ? "-10" : "10", "0.0001"));
+        lmmc_numeric_ode_solution_delete(result.solution);
+        clear(&f);
+    }
+    return 1;
+}
+
 static int roundoff_and_endpoint(void) {
     static const char *const times[] = {"0.1"};
     static const char *const clipped[] = {"0.1234567"};
@@ -367,6 +472,22 @@ static int roundoff_and_endpoint(void) {
         result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && result.samples == 1);
         CHECK(equal(lmmc_numeric_ode_last_time(result.solution), "0.1"));
+        lmmc_numeric_ode_solution_delete(result.solution);
+        f.context.decimal.precision = 6;
+        f.request.dimension = 2;
+        f.state[1] = own(&f, "0");
+        f.equation = 2;
+        f.request.options.absolute_tolerance = own(&f, "1");
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.stop == LMMC_NUMERIC_ODE_ROUNDOFF_LIMIT && result.accepted_steps == 0);
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 1), "0"));
+        lmmc_numeric_ode_solution_delete(result.solution);
+        f.state[0] = own(&f, "1");
+        f.equation = 0;
+        result = lmmc_numeric_ode_solve_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.accepted_steps == 1);
+        CHECK(compare(lmmc_numeric_ode_last_value(result.solution, 0), f.state[0]) > 0);
+        CHECK(equal(lmmc_numeric_ode_last_value(result.solution, 1), "0"));
         lmmc_numeric_ode_solution_delete(result.solution);
         clear(&f);
         if (m == 0) continue;
@@ -475,7 +596,7 @@ static int allocation_recovery(void) {
 }
 
 int main(void) {
-    return sampled_grids() && order_and_tableau() && adaptive_refinement() &&
+    return sampled_grids() && dense_events() && order_and_tableau() && adaptive_refinement() &&
         rational_problem() && backward_repeated_empty() && interruptions() &&
-        roundoff_and_endpoint() && allocation_recovery() ? 0 : 1;
+        translated_times() && roundoff_and_endpoint() && allocation_recovery() ? 0 : 1;
 }

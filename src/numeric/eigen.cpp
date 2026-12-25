@@ -178,6 +178,40 @@ void working_range(std::uint32_t status) {
     if (status & LMMC_DECIMAL_UNDERFLOW) throw Failure{LMMC_NUMERIC_RANGE, status};
 }
 
+void validate_matrix(const lmmc_numeric_real_view_t *entries, std::size_t n,
+                     Execution &execution) {
+    if (!entries || !n) throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
+    if (n > SIZE_MAX / n || n * n > static_cast<std::size_t>(PTRDIFF_MAX) /
+        (2 * sizeof(Decimal))) throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
+    const auto count = n * n;
+    if (count > SIZE_MAX / sizeof(*entries) ||
+        reinterpret_cast<std::uintptr_t>(entries) > UINTPTR_MAX - count * sizeof(*entries))
+        throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
+    for (std::size_t i = 0; i < count; ++i) validate_view(entries[i], execution);
+}
+
+lmmc_numeric_context_t working_policy(lmmc_numeric_context_t policy, std::size_t n) {
+    std::int64_t guard = 24;
+    for (auto size = n; size; size /= 10) guard += 2;
+    if (policy.decimal.precision > LMMC_DECIMAL_MAX_PRECISION - guard)
+        throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
+    policy.decimal.precision += guard;
+    policy.decimal.emax = LMMC_DECIMAL_MAX_EMAX;
+    policy.decimal.emin = LMMC_DECIMAL_MIN_EMIN;
+    policy.decimal.clamp = LMMC_DECIMAL_CLAMP_DEFAULT;
+    policy.decimal.round = LMMC_DECIMAL_ROUND_HALF_EVEN;
+    return policy;
+}
+
+void load_matrix(Arithmetic &a, Values &h, const lmmc_numeric_real_view_t *entries,
+                 const std::uint32_t &status) {
+    for (std::size_t i = 0; i < h.size(); ++i) {
+        if (entries[i].denominator) a.divide(h[i], entries[i].numerator, entries[i].denominator);
+        else a.copy(h[i], entries[i].numerator);
+        working_range(status);
+    }
+}
+
 void solve_block(Arithmetic &a, Values &h, std::size_t n, bool symmetric, bool vectors,
                  Values &real, Values &imaginary, Values &vr, Values &vi,
                  const D *epsilon, std::size_t maximum, std::size_t &iterations,
@@ -287,36 +321,18 @@ extern "C" lmmc_numeric_eigen_result_t lmmc_numeric_eigen_q(
     return guarded<lmmc_numeric_eigen_result_t>([&] {
         lmmc_numeric_eigen_result_t result{};
         Arithmetic output(context, result.status);
-        if (!entries || !n || !maximum || (symmetric != 0 && symmetric != 1) ||
+        if (!maximum || (symmetric != 0 && symmetric != 1) ||
             (vectors != 0 && vectors != 1)) throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
-        if (n > SIZE_MAX / n || n * n > static_cast<std::size_t>(PTRDIFF_MAX) /
-            (2 * sizeof(Decimal))) throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
+        eigen::validate_matrix(entries, n, output.execution);
         const auto count = n * n;
-        if (count > SIZE_MAX / sizeof(*entries) ||
-            reinterpret_cast<std::uintptr_t>(entries) > UINTPTR_MAX - count * sizeof(*entries))
-            throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
-        for (std::size_t i = 0; i < count; ++i) validate_view(entries[i], output.execution);
-        auto policy = *context;
-        std::int64_t guard = 24;
-        for (auto size = n; size; size /= 10) guard += 2;
-        if (policy.decimal.precision > LMMC_DECIMAL_MAX_PRECISION - guard)
-            throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
-        policy.decimal.precision += guard;
-        policy.decimal.emax = LMMC_DECIMAL_MAX_EMAX;
-        policy.decimal.emin = LMMC_DECIMAL_MIN_EMIN;
-        policy.decimal.clamp = LMMC_DECIMAL_CLAMP_DEFAULT;
-        policy.decimal.round = LMMC_DECIMAL_ROUND_HALF_EVEN;
+        const auto policy = eigen::working_policy(*context, n);
         std::uint32_t working_status = 0;
         Arithmetic a(&policy, working_status);
         a.execution.digits(static_cast<std::size_t>(policy.decimal.precision));
         if (symmetric) eigen::symmetry(entries, n, a);
         Values h(a, count);
         auto epsilon = a.make();
-        for (std::size_t i = 0; i < count; ++i) {
-            if (entries[i].denominator) a.divide(h[i], entries[i].numerator, entries[i].denominator);
-            else a.copy(h[i], entries[i].numerator);
-            eigen::working_range(working_status);
-        }
+        eigen::load_matrix(a, h, entries, working_status);
         eigen::power_ten(a, epsilon.get(), -policy.decimal.precision + 8);
         Values real(a, n), imaginary(a, symmetric ? 0 : n);
         Values vr(a, vectors ? count : 0), vi(a, vectors && !symmetric ? count : 0);
@@ -354,5 +370,68 @@ extern "C" void lmmc_numeric_eigen_result_clear(lmmc_numeric_eigen_result_t *res
     lmmc_numeric_array_delete(result->imaginary_values);
     lmmc_numeric_array_delete(result->real_vectors);
     lmmc_numeric_array_delete(result->imaginary_vectors);
+    *result = {};
+}
+
+extern "C" lmmc_numeric_qz_result_t lmmc_numeric_qz_q(
+    const lmmc_numeric_real_view_t *first, const lmmc_numeric_real_view_t *second,
+    std::size_t n, std::size_t maximum, const lmmc_numeric_context_t *context) {
+    using namespace lmmc::numeric;
+    return guarded<lmmc_numeric_qz_result_t>([&] {
+        lmmc_numeric_qz_result_t result{};
+        Arithmetic output(context, result.status);
+        if (!maximum) throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
+        eigen::validate_matrix(first, n, output.execution);
+        eigen::validate_matrix(second, n, output.execution);
+        const auto policy = eigen::working_policy(*context, n);
+        std::uint32_t status = 0;
+        Arithmetic a(&policy, status);
+        a.execution.digits(static_cast<std::size_t>(policy.decimal.precision));
+        const auto count = n * n;
+        auto h = make_array(a, count), t = make_array(a, count);
+        auto q = make_array(a, count), z = make_array(a, count);
+        eigen::load_matrix(a, h->values, first, status);
+        eigen::load_matrix(a, t->values, second, status);
+        auto epsilon = a.make(), exponent = a.make();
+        eigen::power_ten(a, epsilon.get(), -policy.decimal.precision + 8);
+        auto scale = [&](Values &matrix) {
+            std::int64_t shift = 0;
+            bool nonzero = false;
+            for (std::size_t i = 0; i < count; ++i) if (!a.zero(matrix[i])) {
+                const auto e = eigen::adjusted_exponent(a, matrix[i]);
+                if (!nonzero || shift < e) shift = e;
+                nonzero = true;
+            }
+            if (shift) for (std::size_t i = 0; i < count; ++i)
+                eigen::shift_exponent(a, matrix[i], matrix[i], -shift, exponent.get());
+            return shift;
+        };
+        const auto hs = scale(h->values), ts = scale(t->values);
+        eigen::Work work(a, n, epsilon.get());
+        work.qz(h->values, t->values, q->values, z->values, maximum, result.iterations);
+        eigen::working_range(status);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (hs) eigen::shift_exponent(a, h->values[i], h->values[i], hs, exponent.get());
+            if (ts) eigen::shift_exponent(a, t->values[i], t->values[i], ts, exponent.get());
+            output.round(h->values[i], h->values[i]);
+            output.round(t->values[i], t->values[i]);
+            output.round(q->values[i], q->values[i]);
+            output.round(z->values[i], z->values[i]);
+        }
+        output.execution.step(0);
+        result.s = h.release();
+        result.t = t.release();
+        result.q = q.release();
+        result.z = z.release();
+        return result;
+    });
+}
+
+extern "C" void lmmc_numeric_qz_result_clear(lmmc_numeric_qz_result_t *result) {
+    if (!result) return;
+    lmmc_numeric_array_delete(result->s);
+    lmmc_numeric_array_delete(result->t);
+    lmmc_numeric_array_delete(result->q);
+    lmmc_numeric_array_delete(result->z);
     *result = {};
 }

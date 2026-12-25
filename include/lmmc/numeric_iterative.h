@@ -38,7 +38,8 @@ typedef enum lmmc_numeric_iterative_method {
     LMMC_NUMERIC_ITERATIVE_BICGSTAB,
     LMMC_NUMERIC_ITERATIVE_GMRES,
     LMMC_NUMERIC_ITERATIVE_MINRES,
-    LMMC_NUMERIC_ITERATIVE_LSQR
+    LMMC_NUMERIC_ITERATIVE_LSQR,
+    LMMC_NUMERIC_ITERATIVE_LSMR
 } lmmc_numeric_iterative_method_t;
 
 typedef enum lmmc_numeric_preconditioner_kind {
@@ -67,6 +68,16 @@ typedef struct lmmc_numeric_iterative_problem {
     lmmc_numeric_iterative_options_t options;
 } lmmc_numeric_iterative_problem_t;
 
+/** Only RESIDUAL and STATIONARY certify convergence. */
+typedef enum lmmc_numeric_iterative_termination {
+    LMMC_NUMERIC_ITERATIVE_RESIDUAL,
+    LMMC_NUMERIC_ITERATIVE_STATIONARY,
+    LMMC_NUMERIC_ITERATIVE_ITERATION_LIMIT,
+    LMMC_NUMERIC_ITERATIVE_STAGNATION,
+    LMMC_NUMERIC_ITERATIVE_BREAKDOWN,
+    LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT
+} lmmc_numeric_iterative_termination_t;
+
 typedef struct lmmc_numeric_iterative_result {
     lmmc_numeric_code_t code;
     uint32_t status;
@@ -75,15 +86,20 @@ typedef struct lmmc_numeric_iterative_result {
     lmmc_numeric_array_t *solution;
     lmmc_decimal_t *initial_residual_norm;
     lmmc_decimal_t *final_residual_norm;
+    lmmc_numeric_iterative_termination_t termination;
+    lmmc_decimal_t *solution_norm;
+    lmmc_decimal_t *normal_residual_norm;
+    lmmc_decimal_t *operator_norm_estimate;
+    lmmc_decimal_t *condition_estimate;
 } lmmc_numeric_iterative_result_t;
 
-/* Supply exactly one positive-dimensional canonical CSR matrix or operator.
+/** Supply exactly one positive-dimensional canonical CSR matrix or operator.
  * CSR offsets start at zero, end at nonzeros and are nondecreasing; column
  * indices within each row are strictly increasing and in range. Scalar inputs
  * are borrowed finite real ratios. rhs has rows entries; initial_guess has
- * columns entries, or NULL selects zero. Every method except LSQR is square.
+ * columns entries, or NULL selects zero. Only LSQR and LSMR allow rectangles.
  * CG requires a positive-definite symmetric operator; MINRES requires symmetry.
- * Matrix-free and LSQR tasks use NONE. Explicit MINRES accepts NONE or positive
+ * Matrix-free, LSQR and LSMR tasks use NONE. MINRES accepts NONE or positive
  * Jacobi; CG/BiCGStab/GMRES accept all four preconditioners.
  *
  * Precision and maximum_iterations are positive. Tolerances are finite and
@@ -91,15 +107,20 @@ typedef struct lmmc_numeric_iterative_result {
  * absolute drop_tolerance and positive maximum_fill. ILUT retains the largest
  * maximum_fill entries on each side of each diagonal (ties by column), always
  * preserving the diagonal; ILU0 retains the supplied CSR pattern. Other methods
- * ignore those controls. Matrix-free LSQR requires both callbacks.
+ * ignore those controls. Matrix-free LSQR and LSMR require both callbacks.
+ * Both seek the minimum-length correction to the initial guess, hence the
+ * minimum-norm least-squares solution from zero, including deficient systems.
  *
  * Guarded Decimal arithmetic computes the solution. Convergence uses
- * ||b-Ax|| <= absolute_tolerance + relative_tolerance*||b||. LSQR also accepts
- * ||A^T(r/||r||)||/anorm <= relative_tolerance, where anorm is the Golub-Kahan
- * norm estimate; a zero operator with zero gradient is stationary.
- * Diagnostics and convergence are recomputed for the target-rounded solution.
- * Iteration/basis exhaustion returns OK with converged=0 and the last point.
- * Numerical diagnostics have conditioning-dependent accuracy. Domain, range,
+ * ||r|| <= absolute_tolerance + relative_tolerance*||b|| for r = b - Ax.
+ * LSQR and LSMR also accept ||A^T r|| <= relative_tolerance*anorm*||r||.
+ * Residual and solution norms and convergence refer to the target-rounded x.
+ * Only LSQR and LSMR return normal_residual_norm = ||A^T r||. After at least
+ * one step they also return anorm and condition_estimate, the Frobenius norm
+ * and condition estimates from the projected bidiagonal problem. These do not
+ * detect null spaces outside the Krylov subspace. Absent outputs are NULL.
+ * Exhaustion, stagnation, breakdown and precision loss return OK with the last
+ * candidate and converged=0. Diagnostics depend on conditioning. Domain, range,
  * callback, allocation and execution failures return null owned pointers.
  * Successful outputs use context->allocator and survive the call; inputs remain
  * untouched. Status reports final output rounding. */

@@ -44,6 +44,24 @@ LMMC_NUMERIC_API lmmc_numeric_eigen_result_t lmmc_numeric_eigen_q(
 /* Releases owned arrays and resets the result. NULL is accepted. */
 LMMC_NUMERIC_API void lmmc_numeric_eigen_result_clear(lmmc_numeric_eigen_result_t *result);
 
+typedef struct lmmc_numeric_qz_result {
+    lmmc_numeric_code_t code;
+    uint32_t status;
+    size_t iterations;
+    lmmc_numeric_array_t *s;
+    lmmc_numeric_array_t *t;
+    lmmc_numeric_array_t *q;
+    lmmc_numeric_array_t *z;
+} lmmc_numeric_qz_result_t;
+
+/* Real generalized Schur form A=Q*S*Z^T, B=Q*T*Z^T. S is quasi-triangular,
+ * T triangular, Q and Z orthogonal. B may be singular. Input layout,
+ * precision, iteration limit and array ownership follow the eigen API. */
+LMMC_NUMERIC_API lmmc_numeric_qz_result_t lmmc_numeric_qz_q(
+    const lmmc_numeric_real_view_t *a, const lmmc_numeric_real_view_t *b,
+    size_t size, size_t maximum_iterations, const lmmc_numeric_context_t *context);
+LMMC_NUMERIC_API void lmmc_numeric_qz_result_clear(lmmc_numeric_qz_result_t *result);
+
 #ifdef __cplusplus
 }
 #endif

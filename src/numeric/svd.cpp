@@ -1,6 +1,6 @@
 #include <lmmc/numeric_svd.h>
 
-#include "numeric_array_internal.hpp"
+#include "svd_internal.hpp"
 #include <lmmc/decimal_digits.h>
 #include <algorithm>
 #include <cstdio>
@@ -283,6 +283,26 @@ void transpose(Values &matrix, std::size_t size, Arithmetic &a) {
 }
 
 } // namespace
+
+ThinSVD thin_svd(const lmmc_numeric_real_view_t *entries, std::size_t rows,
+    std::size_t columns, std::size_t maximum_sweeps, const lmmc_numeric_context_t &context) {
+    auto work = working_context(&context, rows, columns);
+    std::uint32_t flags = 0;
+    Arithmetic a(&work, flags);
+    auto f = factor(entries, rows, columns, maximum_sweeps, context.decimal.precision,
+                    a, flags, vectors::Thin);
+    Values scratch(a, 4);
+    a.integer(scratch[0], 0);
+    const auto rank = retained(f, {scratch[0], nullptr}, std::max(rows, columns),
+                               context.decimal.precision, scratch, a);
+    for (std::size_t i = 0; i < rank; ++i) {
+        auto value = f.sigma->values[i];
+        shift(value, value, f.scale, scratch[2], a);
+    }
+    if (rows < columns) f.u.swap(f.v);
+    return {std::move(f.u), std::move(f.sigma), std::move(f.v), rank};
+}
+
 } // namespace lmmc::numeric
 
 extern "C" lmmc_numeric_svd_result_t lmmc_numeric_svd_q(

@@ -66,20 +66,25 @@ void symmetry(Arithmetic &a, const lmmc_numeric_sparse_view_t &matrix) {
     }
 }
 
+bool is_least_squares(lmmc_numeric_iterative_method_t method) {
+    return method == LMMC_NUMERIC_ITERATIVE_LSQR || method == LMMC_NUMERIC_ITERATIVE_LSMR;
+}
+
 void validate(Arithmetic &a, const lmmc_numeric_iterative_problem_t *p,
               std::size_t &m, std::size_t &n) {
     if (!p || (!p->matrix == !p->operation) || !p->rhs || !p->options.maximum_iterations ||
         a.context().decimal.precision <= 0 ||
-        enum_value(p->options.method) > LMMC_NUMERIC_ITERATIVE_LSQR ||
+        enum_value(p->options.method) > LMMC_NUMERIC_ITERATIVE_LSMR ||
         enum_value(p->options.preconditioner) > LMMC_NUMERIC_PRECONDITIONER_ILUT)
         throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
     const auto &o = p->options;
+    const bool least_squares = is_least_squares(o.method);
     m = p->matrix ? p->matrix->rows : p->operation->rows;
     n = p->matrix ? p->matrix->columns : p->operation->columns;
-    if (!m || !n || (o.method != LMMC_NUMERIC_ITERATIVE_LSQR && m != n) ||
+    if (!m || !n || (!least_squares && m != n) ||
         (o.method == LMMC_NUMERIC_ITERATIVE_GMRES && !o.restart) ||
         (o.preconditioner == LMMC_NUMERIC_PRECONDITIONER_ILUT && !o.maximum_fill) ||
-        ((p->operation || o.method == LMMC_NUMERIC_ITERATIVE_LSQR) &&
+        ((p->operation || least_squares) &&
          o.preconditioner != LMMC_NUMERIC_PRECONDITIONER_NONE) ||
         (o.method == LMMC_NUMERIC_ITERATIVE_MINRES && o.preconditioner > LMMC_NUMERIC_PRECONDITIONER_JACOBI))
         throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
@@ -97,7 +102,7 @@ void validate(Arithmetic &a, const lmmc_numeric_iterative_problem_t *p,
     }
     if (p->operation) {
         if (!p->operation->forward ||
-            (o.method == LMMC_NUMERIC_ITERATIVE_LSQR && !p->operation->transpose))
+            (least_squares && !p->operation->transpose))
             throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
     } else {
         const auto &matrix = *p->matrix;
@@ -127,9 +132,8 @@ Work::Work(Arithmetic &arithmetic, const lmmc_numeric_iterative_problem_t &input
            std::uint32_t &working_status, std::size_t rows, std::size_t columns)
     : a(arithmetic), problem(input), status(working_status), m(rows), n(columns),
       entries(matrix_values(a, input.matrix)), b(a, m), x(a, n), r(a, m), ax(a, m),
-      gradient(a, input.options.method == LMMC_NUMERIC_ITERATIVE_LSQR ? n : 0),
-      normalized(a, input.options.method == LMMC_NUMERIC_ITERATIVE_LSQR ? m : 0),
-      constants(a, 8), scratch(a, 5),
+      gradient(a, is_least_squares(input.options.method) ? n : 0),
+      constants(a, gradient.size() ? 9 : 8), scratch(a, 5),
       inputs(Allocator<const D *>(a.context().allocator)), outputs(Allocator<D *>(a.context().allocator)),
       preconditioner(a, input, entries, n) {
     if (input.operation) { inputs.resize(std::max(m, n)); outputs.resize(std::max(m, n)); }
@@ -141,7 +145,6 @@ Work::Work(Arithmetic &arithmetic, const lmmc_numeric_iterative_problem_t &input
     load(a, constants[0], input.options.absolute_tolerance);
     load(a, constants[1], input.options.relative_tolerance);
     a.integer(constants[5], 0);
-    a.integer(constants[6], 0);
     a.integer(constants[7], 1);
     norm(constants[2], b);
     a.fma(constants[2], constants[1], constants[2], constants[0]);
@@ -165,10 +168,7 @@ void Work::apply(const Values &input, Values &output, bool transpose) {
         const auto callback = transpose ? problem.operation->transpose : problem.operation->forward;
         const auto code = callback(problem.operation->user, inputs.data(), input.size(),
                                    outputs.data(), output.size(), &a.context());
-        const auto value = enum_value(code);
-        if (value > LMMC_NUMERIC_INTERNAL_INVARIANT)
-            throw Failure{LMMC_NUMERIC_INTERNAL_INVARIANT};
-        if (code != LMMC_NUMERIC_OK) throw Failure{code};
+        callback_checked(code);
         for (std::size_t i = 0; i < output.size(); ++i) a.finite(output[i]);
     } else {
         const auto &matrix = *problem.matrix;
@@ -222,19 +222,42 @@ bool Work::residual() {
     apply(x, ax);
     for (std::size_t i = 0; i < m; ++i) a.subtract(r[i], b[i], ax[i]);
     norm(constants[4], r);
-    range();
-    return a.compare(constants[4], constants[2]) <= 0;
+    if (gradient.size()) {
+        if (a.zero(constants[4])) a.integer(constants[6], 0);
+        else {
+            apply(r, gradient, true);
+            norm(constants[6], gradient);
+        }
+    }
+    if (a.compare(constants[4], constants[2]) <= 0) {
+        termination = LMMC_NUMERIC_ITERATIVE_RESIDUAL;
+        return true;
+    }
+    if (!gradient.size()) return false;
+    if (!a.zero(constants[6])) {
+        if (a.zero(constants[5])) return false;
+        a.divide(scratch[4], constants[6], constants[4]);
+        a.divide(scratch[4], scratch[4], constants[5]);
+        range();
+        if (a.compare(scratch[4], constants[1]) > 0) return false;
+    }
+    termination = LMMC_NUMERIC_ITERATIVE_STATIONARY;
+    return true;
 }
 
-bool Work::stationary() {
-    if (a.zero(constants[4])) return true;
-    divide(normalized, r, constants[4]);
-    apply(normalized, gradient, true);
-    norm(scratch[4], gradient);
-    if (a.zero(constants[5])) return a.zero(scratch[4]);
-    a.divide(scratch[4], scratch[4], constants[5]);
+bool Work::update(const D *scale, const Values &direction) {
+    bool changed = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (changed) a.fma(x[i], scale, direction[i], x[i]);
+        else {
+            a.fma(scratch[3], scale, direction[i], x[i]);
+            if (!a.compare(scratch[3], x[i])) continue;
+            a.copy(x[i], scratch[3]);
+            changed = true;
+        }
+    }
     range();
-    return a.compare(scratch[4], constants[1]) <= 0;
+    return changed;
 }
 
 } // namespace lmmc::numeric::iterative
@@ -271,18 +294,38 @@ extern "C" lmmc_numeric_iterative_result_t lmmc_numeric_iterative_q(
         case LMMC_NUMERIC_ITERATIVE_BICGSTAB: work.bicgstab(); break;
         case LMMC_NUMERIC_ITERATIVE_GMRES: work.gmres(); break;
         case LMMC_NUMERIC_ITERATIVE_MINRES: work.minres(); break;
-        case LMMC_NUMERIC_ITERATIVE_LSQR: work.lsqr(); break;
+        case LMMC_NUMERIC_ITERATIVE_LSQR:
+        case LMMC_NUMERIC_ITERATIVE_LSMR: work.least_squares(); break;
         }
         work.range();
         auto solution = make_array(output, n);
-        auto initial_norm = output.make(), final_norm = output.make();
+        auto initial_norm = output.make(), final_norm = output.make(), solution_norm = output.make();
+        Decimal normal_norm, operator_norm, condition;
         for (std::size_t i = 0; i < n; ++i) {
             output.round(solution->values[i], work.x[i]);
             a.copy(work.x[i], solution->values[i]);
         }
         result.converged = work.residual();
-        if (!result.converged && problem->options.method == LMMC_NUMERIC_ITERATIVE_LSQR)
-            result.converged = work.stationary();
+        result.termination = work.termination;
+        if (!result.converged) {
+            if (work.termination == LMMC_NUMERIC_ITERATIVE_RESIDUAL ||
+                work.termination == LMMC_NUMERIC_ITERATIVE_STATIONARY)
+                result.termination = LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT;
+            else if (work.iterations == problem->options.maximum_iterations)
+                result.termination = LMMC_NUMERIC_ITERATIVE_ITERATION_LIMIT;
+        }
+        work.norm(work.scratch[4], work.x);
+        output.round(solution_norm.get(), work.scratch[4]);
+        if (work.gradient.size()) {
+            normal_norm = output.make();
+            output.round(normal_norm.get(), work.constants[6]);
+            if (work.iterations) {
+                operator_norm = output.make();
+                condition = output.make();
+                output.round(operator_norm.get(), work.constants[5]);
+                output.round(condition.get(), work.constants[8]);
+            }
+        }
         output.round(initial_norm.get(), work.constants[3]);
         output.round(final_norm.get(), work.constants[4]);
         output.execution.step(0);
@@ -290,6 +333,10 @@ extern "C" lmmc_numeric_iterative_result_t lmmc_numeric_iterative_q(
         result.solution = solution.release();
         result.initial_residual_norm = initial_norm.release();
         result.final_residual_norm = final_norm.release();
+        result.solution_norm = solution_norm.release();
+        result.normal_residual_norm = normal_norm.release();
+        result.operator_norm_estimate = operator_norm.release();
+        result.condition_estimate = condition.release();
         return result;
     });
 }
@@ -299,7 +346,15 @@ extern "C" void lmmc_numeric_iterative_result_clear(lmmc_numeric_iterative_resul
     lmmc_numeric_array_delete(result->solution);
     lmmc_decimal_delete(result->initial_residual_norm);
     lmmc_decimal_delete(result->final_residual_norm);
+    lmmc_decimal_delete(result->solution_norm);
+    lmmc_decimal_delete(result->normal_residual_norm);
+    lmmc_decimal_delete(result->operator_norm_estimate);
+    lmmc_decimal_delete(result->condition_estimate);
     result->solution = nullptr;
     result->initial_residual_norm = nullptr;
     result->final_residual_norm = nullptr;
+    result->solution_norm = nullptr;
+    result->normal_residual_norm = nullptr;
+    result->operator_norm_estimate = nullptr;
+    result->condition_estimate = nullptr;
 }

@@ -36,7 +36,9 @@ static int near(const D *a, const D *b, const char *tolerance) {
     return ok && !(status & LMMC_DECIMAL_ERRORS) && order < 0;
 }
 static int empty(lmmc_numeric_iterative_result_t result) {
-    return !result.solution && !result.initial_residual_norm && !result.final_residual_norm;
+    return !result.solution && !result.initial_residual_norm && !result.final_residual_norm &&
+        !result.solution_norm && !result.normal_residual_norm && !result.operator_norm_estimate &&
+        !result.condition_estimate;
 }
 
 typedef struct fixture {
@@ -114,7 +116,18 @@ static int certificate(const fixture *f, lmmc_numeric_iterative_result_t result,
     }
     CHECK(lmmc_decimal_sqrt_q(norm, norm, &policy, &status));
     CHECK(near(result.final_residual_norm, norm, tolerance));
-    if (stationary && result.converged) for (j = 0; j < f->matrix.columns; ++j) {
+    CHECK(lmmc_decimal_copy_q(norm, zero, &status));
+    for (j = 0; j < f->matrix.columns; ++j) {
+        const D *x = lmmc_numeric_array_get(result.solution, j);
+        CHECK(lmmc_decimal_fma_q(norm, x, x, norm, &policy, &status));
+    }
+    CHECK(lmmc_decimal_sqrt_q(norm, norm, &policy, &status));
+    CHECK(result.solution_norm && near(result.solution_norm, norm, tolerance));
+    CHECK(!!result.normal_residual_norm == (f->problem.options.method >= LMMC_NUMERIC_ITERATIVE_LSQR));
+    CHECK(!!result.operator_norm_estimate == (result.normal_residual_norm && result.iterations));
+    CHECK(!!result.condition_estimate == !!result.operator_norm_estimate);
+    CHECK(lmmc_decimal_copy_q(norm, zero, &status));
+    if (result.normal_residual_norm) for (j = 0; j < f->matrix.columns; ++j) {
         CHECK(lmmc_decimal_copy_q(gradient, zero, &status));
         for (i = 0; i < f->matrix.rows; ++i) for (k = f->offsets[i]; k < f->offsets[i + 1]; ++k)
             if (f->columns[k] == j) {
@@ -123,7 +136,12 @@ static int certificate(const fixture *f, lmmc_numeric_iterative_result_t result,
                 else CHECK(lmmc_decimal_copy_q(entry, f->entries[k].numerator, &status));
                 CHECK(lmmc_decimal_fma_q(gradient, entry, r[i], gradient, &policy, &status));
             }
-        CHECK(near(gradient, zero, tolerance));
+        if (stationary && result.converged) CHECK(near(gradient, zero, tolerance));
+        CHECK(lmmc_decimal_fma_q(norm, gradient, gradient, norm, &policy, &status));
+    }
+    if (result.normal_residual_norm) {
+        CHECK(lmmc_decimal_sqrt_q(norm, norm, &policy, &status));
+        CHECK(near(result.normal_residual_norm, norm, tolerance));
     }
     CHECK(!(status & LMMC_DECIMAL_ERRORS));
     for (i = 0; i < f->matrix.rows; ++i) lmmc_decimal_delete(r[i]);
@@ -144,6 +162,8 @@ static int reference(fixture *f, const char *const *expected, const char *denomi
     result = lmmc_numeric_iterative_q(&f->problem, &f->context);
     CHECK(result.code == LMMC_NUMERIC_OK && result.converged);
     CHECK(result.iterations <= f->problem.options.maximum_iterations);
+    CHECK(result.termination == (stationary ? LMMC_NUMERIC_ITERATIVE_STATIONARY :
+        LMMC_NUMERIC_ITERATIVE_RESIDUAL));
     CHECK(certificate(f, result, stationary));
     for (i = 0; i < f->matrix.columns; ++i) {
         D *numerator = number(expected[i]);
@@ -178,11 +198,11 @@ static int mathematics(void) {
     for (precision = 0; precision < 2; ++precision) {
         fixture f;
         setup(&f, 3, 3, spd, spd_rhs, precision ? 100 : 15);
-        for (method = LMMC_NUMERIC_ITERATIVE_CG; method <= LMMC_NUMERIC_ITERATIVE_LSQR; ++method) {
+        for (method = LMMC_NUMERIC_ITERATIVE_CG; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
             f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
             for (preconditioner = 0; preconditioner <= 3; ++preconditioner) {
                 if ((method == LMMC_NUMERIC_ITERATIVE_MINRES && preconditioner > 1) ||
-                    (method == LMMC_NUMERIC_ITERATIVE_LSQR && preconditioner)) continue;
+                    (method >= LMMC_NUMERIC_ITERATIVE_LSQR && preconditioner)) continue;
                 f.problem.options.preconditioner = (lmmc_numeric_preconditioner_kind_t)preconditioner;
                 CHECK(reference(&f, solution, "1", 0));
             }
@@ -190,7 +210,7 @@ static int mathematics(void) {
         /* Ratios force p100 work rather than a binary64-compatible integer path. */
         for (i = 0; i < 3; ++i) f.rhs[i].denominator = literal(&f, "3");
         f.problem.options.preconditioner = LMMC_NUMERIC_PRECONDITIONER_NONE;
-        for (method = 0; method <= 4; ++method) {
+        for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
             f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
             CHECK(reference(&f, solution, "3", 0));
         }
@@ -223,6 +243,86 @@ static int mathematics(void) {
         f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSQR;
         CHECK(reference(&f, least_squares, "3", 1));
         dispose(&f);
+    }
+    return 1;
+}
+
+static int least_squares(void) {
+    const char *const tall[] = {"1", "2", "2", "4", "0", "0"};
+    const char *const inconsistent[] = {"3", "6", "1"}, *const minimal[] = {"3", "6"};
+    const char *const wide[] = {"1", "0", "1", "0", "1", "1"};
+    const char *const rhs[] = {"1", "2"}, *const from_zero[] = {"0", "1", "1"};
+    const char *const from_guess[] = {"1", "2", "0"};
+    const char *const deficient[] = {"1", "2", "0", "2", "4", "0"};
+    const char *const incompatible[] = {"1", "3"}, *const shortest[] = {"7", "14", "0"};
+    const char *const diagonal[] = {"1", "0", "0", "2"}, *const ones[] = {"1", "1"};
+    const char *const ill_conditioned[] = {"1", "0", "0", "1e-6"};
+    const char *const scaled_rhs[] = {"1", "2e-6"};
+    int precision, method;
+    for (precision = 0; precision < 2; ++precision) {
+        const int digits = precision ? 100 : 15;
+        const char *tolerance = precision ? "1e-90" : "1e-12";
+        for (method = LMMC_NUMERIC_ITERATIVE_LSQR; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
+            fixture f;
+            lmmc_numeric_iterative_result_t result;
+            D *denominator, *scaled;
+            uint32_t status = 0;
+            setup(&f, 3, 2, tall, inconsistent, digits);
+            f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+            CHECK(reference(&f, minimal, "5", 1));
+            dispose(&f);
+            setup(&f, 2, 3, deficient, incompatible, digits);
+            f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+            CHECK(reference(&f, shortest, "25", 1));
+            dispose(&f);
+            setup(&f, 2, 3, wide, rhs, digits);
+            f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+            CHECK(reference(&f, from_zero, "1", 0));
+            f.guess[0].numerator = literal(&f, "1");
+            f.guess[1].numerator = literal(&f, "1");
+            f.guess[2].numerator = literal(&f, "-1");
+            f.problem.initial_guess = f.guess;
+            CHECK(reference(&f, from_guess, "1", 0));
+            dispose(&f);
+
+            /* The first Krylov line is x=t(1,2). Minimizing ||r|| gives 5/17;
+             * minimizing ||A^T r|| gives 17/65. */
+            setup(&f, 2, 2, diagonal, ones, digits);
+            f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+            f.problem.options.maximum_iterations = 1;
+            result = lmmc_numeric_iterative_q(&f.problem, &f.context);
+            CHECK(result.code == LMMC_NUMERIC_OK && !result.converged && result.iterations == 1);
+            CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_ITERATION_LIMIT);
+            CHECK(certificate(&f, result, 0));
+            denominator = literal(&f, method == LMMC_NUMERIC_ITERATIVE_LSQR ? "17" : "65");
+            scaled = literal(&f, "0");
+            CHECK(lmmc_decimal_multiply_q(scaled, denominator, lmmc_numeric_array_get(result.solution, 0),
+                &f.context.decimal, &status));
+            CHECK(near(scaled, literal(&f, method == LMMC_NUMERIC_ITERATIVE_LSQR ? "5" : "17"), tolerance));
+            CHECK(near(result.condition_estimate, literal(&f, "1"), tolerance));
+            lmmc_numeric_iterative_result_clear(&result);
+            f.problem.options.maximum_iterations = 2;
+            result = lmmc_numeric_iterative_q(&f.problem, &f.context);
+            CHECK(result.code == LMMC_NUMERIC_OK && result.converged && result.iterations == 2);
+            CHECK(certificate(&f, result, 0));
+            CHECK(near(result.condition_estimate, literal(&f, "2.5"), tolerance));
+            CHECK(lmmc_decimal_multiply_q(scaled, result.operator_norm_estimate, result.operator_norm_estimate,
+                &f.context.decimal, &status));
+            CHECK(near(scaled, literal(&f, "5"), tolerance));
+            lmmc_numeric_iterative_result_clear(&result);
+            dispose(&f);
+
+            setup(&f, 2, 2, ill_conditioned, scaled_rhs, digits);
+            f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+            result = lmmc_numeric_iterative_q(&f.problem, &f.context);
+            CHECK(result.code == LMMC_NUMERIC_OK && result.converged);
+            CHECK(certificate(&f, result, 0));
+            CHECK(near(lmmc_numeric_array_get(result.solution, 1), literal(&f, "2"), tolerance));
+            CHECK(near(result.condition_estimate, literal(&f, "1000000.000001"),
+                precision ? "1e-80" : "1e-8"));
+            lmmc_numeric_iterative_result_clear(&result);
+            dispose(&f);
+        }
     }
     return 1;
 }
@@ -282,24 +382,27 @@ static int guesses_and_bounds(void) {
     setup(&f, 3, 3, spd, spd_rhs, 100);
     for (i = 0; i < 3; ++i) f.guess[i] = (lmmc_numeric_real_view_t){literal(&f, solution[i]), NULL};
     f.problem.initial_guess = f.guess;
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         result = lmmc_numeric_iterative_q(&f.problem, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && result.converged && !result.iterations);
+        CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_RESIDUAL);
+        CHECK(certificate(&f, result, 0));
         CHECK(lmmc_decimal_is_zero(result.initial_residual_norm));
         lmmc_numeric_iterative_result_clear(&result);
     }
     f.guess[0].numerator = literal(&f, "0.5");
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         CHECK(reference(&f, solution, "1", 0));
     }
     f.problem.initial_guess = NULL;
     f.problem.options.maximum_iterations = 1;
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         result = lmmc_numeric_iterative_q(&f.problem, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && !result.converged && result.iterations == 1);
+        CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_ITERATION_LIMIT);
         CHECK(certificate(&f, result, 0));
         lmmc_numeric_iterative_result_clear(&result);
     }
@@ -307,11 +410,12 @@ static int guesses_and_bounds(void) {
     setup(&f, 1, 1, scalar, scalar_rhs, 2);
     f.problem.options.absolute_tolerance.numerator = literal(&f, "0");
     f.problem.options.relative_tolerance.numerator = literal(&f, "1e-20");
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         D *expected = number("0.33"), *residual = number("0.01");
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         result = lmmc_numeric_iterative_q(&f.problem, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && !result.converged);
+        CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT);
         CHECK(equal(lmmc_numeric_array_get(result.solution, 0), expected));
         CHECK(equal(result.final_residual_norm, residual));
         CHECK(result.status & LMMC_DECIMAL_INEXACT);
@@ -323,17 +427,33 @@ static int guesses_and_bounds(void) {
     f.problem.options.method = LMMC_NUMERIC_ITERATIVE_GMRES;
     result = lmmc_numeric_iterative_q(&f.problem, &f.context);
     CHECK(result.code == LMMC_NUMERIC_OK && !result.converged && !result.iterations);
+    CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_BREAKDOWN);
     CHECK(certificate(&f, result, 0));
     lmmc_numeric_iterative_result_clear(&result);
     f.problem.options.method = LMMC_NUMERIC_ITERATIVE_MINRES;
     result = lmmc_numeric_iterative_q(&f.problem, &f.context);
     CHECK(result.code == LMMC_NUMERIC_OK && !result.converged);
     lmmc_numeric_iterative_result_clear(&result);
-    f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSQR;
-    result = lmmc_numeric_iterative_q(&f.problem, &f.context);
-    CHECK(result.code == LMMC_NUMERIC_OK && result.converged && !result.iterations);
-    CHECK(certificate(&f, result, 1));
-    lmmc_numeric_iterative_result_clear(&result);
+    for (method = LMMC_NUMERIC_ITERATIVE_LSQR; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
+        f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
+        result = lmmc_numeric_iterative_q(&f.problem, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.converged && !result.iterations);
+        CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_STATIONARY);
+        CHECK(certificate(&f, result, 1));
+        lmmc_numeric_iterative_result_clear(&result);
+    }
+    dispose(&f);
+    {
+        const char *const skew[] = {"0", "-1", "1", "0"}, *const rhs[] = {"1", "0"};
+        setup(&f, 2, 2, skew, rhs, 15);
+        f.problem.options.method = LMMC_NUMERIC_ITERATIVE_GMRES;
+        f.problem.options.restart = 1;
+        result = lmmc_numeric_iterative_q(&f.problem, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && !result.converged && result.iterations == 1);
+        CHECK(result.termination == LMMC_NUMERIC_ITERATIVE_STAGNATION);
+        CHECK(certificate(&f, result, 0));
+        lmmc_numeric_iterative_result_clear(&result);
+    }
     dispose(&f);
     return 1;
 }
@@ -404,12 +524,12 @@ static int callbacks(void) {
         operation = (lmmc_numeric_linear_operator_t){3, 3, forward, transpose, &state};
         f.problem.matrix = NULL;
         f.problem.operation = &operation;
-        for (method = 0; method < 5; ++method) {
+        for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
             f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
             CHECK(reference(&f, solution, "1", 0));
         }
         CHECK(state.transpose_calls > 0);
-        for (code = LMMC_NUMERIC_INVALID_ARGUMENT; code <= LMMC_NUMERIC_INTERNAL_INVARIANT; ++code) {
+        for (code = LMMC_NUMERIC_INVALID_ARGUMENT; code <= LMMC_NUMERIC_ITERATION_LIMIT; ++code) {
             state.calls = 0; state.fail_at = 2; state.failure = (lmmc_numeric_code_t)code;
             result = lmmc_numeric_iterative_q(&f.problem, &f.context);
             CHECK(result.code == state.failure && empty(result));
@@ -436,6 +556,8 @@ static int callbacks(void) {
         operation.columns = 2;
         f.problem.matrix = NULL; f.problem.operation = &operation;
         f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSQR;
+        CHECK(reference(&f, expected, "3", 1));
+        f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSMR;
         CHECK(reference(&f, expected, "3", 1));
         dispose(&f);
     }
@@ -495,6 +617,8 @@ static int invalid_inputs(void) {
     CHECK(failure(&f, LMMC_NUMERIC_INVALID_ARGUMENT));
     f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSQR;
     f.problem.options.preconditioner = LMMC_NUMERIC_PRECONDITIONER_JACOBI;
+    CHECK(failure(&f, LMMC_NUMERIC_INVALID_ARGUMENT));
+    f.problem.options.method = LMMC_NUMERIC_ITERATIVE_LSMR;
     CHECK(failure(&f, LMMC_NUMERIC_INVALID_ARGUMENT));
     f.problem.options = options;
     f.matrix.rows = 0;
@@ -589,13 +713,13 @@ static int recovery(void) {
     setup(&f, 3, 3, spd, spd_rhs, 100);
     f.context.allocator = (lmmc_decimal_allocator_t){&memory, allocate, deallocate};
     f.context.charge = charge; f.context.work_user = &budget;
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         for (kind = 0; kind < 4; ++kind) {
             lmmc_numeric_iterative_result_t result;
             size_t faults[6], stops[5];
             if ((method == LMMC_NUMERIC_ITERATIVE_MINRES && kind > 1) ||
-                (method == LMMC_NUMERIC_ITERATIVE_LSQR && kind)) continue;
+                (method >= LMMC_NUMERIC_ITERATIVE_LSQR && kind)) continue;
             f.problem.options.preconditioner = (lmmc_numeric_preconditioner_kind_t)kind;
             memory.calls = 0; memory.fail_at = 0; budget.remaining = SIZE_MAX;
             result = lmmc_numeric_iterative_q(&f.problem, &f.context);
@@ -639,7 +763,7 @@ static int rounding_and_range(void) {
     setup(&f, 1, 1, identity, tiny_rhs, 15);
     f.problem.options.absolute_tolerance.numerator = literal(&f, "0");
     f.context.decimal.emin = -10;
-    for (method = 0; method < 5; ++method) {
+    for (method = 0; method <= LMMC_NUMERIC_ITERATIVE_LSMR; ++method) {
         f.problem.options.method = (lmmc_numeric_iterative_method_t)method;
         result = lmmc_numeric_iterative_q(&f.problem, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && !result.converged);
@@ -660,6 +784,6 @@ static int rounding_and_range(void) {
 }
 
 int main(void) {
-    return mathematics() && preconditioners() && guesses_and_bounds() &&
+    return mathematics() && least_squares() && preconditioners() && guesses_and_bounds() &&
         callbacks() && invalid_inputs() && recovery() && rounding_and_range() ? 0 : 1;
 }

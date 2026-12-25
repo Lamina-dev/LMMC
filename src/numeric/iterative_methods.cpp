@@ -16,9 +16,13 @@ void Work::cg() {
         dot(alpha, p, q);
         if (a.zero(alpha) || lmmc_decimal_sign(alpha)) throw Failure{LMMC_NUMERIC_DOMAIN};
         a.divide(alpha, rho, alpha);
-        axpy(x, alpha, p);
+        const bool changed = update(alpha, p);
         ++iterations;
         if (residual() || iterations == problem.options.maximum_iterations) return;
+        if (!changed) {
+            termination = LMMC_NUMERIC_ITERATIVE_STAGNATION;
+            return;
+        }
         preconditioner.apply(r, z);
         dot(next, r, z);
         if (a.zero(next) || lmmc_decimal_sign(next)) throw Failure{LMMC_NUMERIC_DOMAIN};
@@ -40,7 +44,7 @@ void Work::bicgstab() {
     for (std::size_t i = 0; i < n; ++i) { a.integer(p[i], 0); a.integer(v[i], 0); }
     while (iterations < problem.options.maximum_iterations) {
         dot(rho, shadow, r);
-        if (a.zero(rho) || a.zero(omega)) throw Failure{LMMC_NUMERIC_DOMAIN};
+        if (a.zero(rho) || a.zero(omega)) return;
         a.divide(beta, rho, previous);
         a.divide(temp, alpha, omega);
         a.multiply(beta, beta, temp);
@@ -52,9 +56,9 @@ void Work::bicgstab() {
         preconditioner.apply(p, z);
         apply(z, v);
         dot(denominator, shadow, v);
-        if (a.zero(denominator)) throw Failure{LMMC_NUMERIC_DOMAIN};
+        if (a.zero(denominator)) return;
         a.divide(alpha, rho, denominator);
-        axpy(x, alpha, z);
+        const bool changed = update(alpha, z);
         ++iterations;
         if (residual()) return;
         // Recompute the intermediate residual as well: its recursive value can
@@ -62,11 +66,14 @@ void Work::bicgstab() {
         preconditioner.apply(r, z);
         apply(z, t);
         dot(denominator, t, t);
-        if (a.zero(denominator)) throw Failure{LMMC_NUMERIC_DOMAIN};
+        if (a.zero(denominator)) return;
         dot(omega, t, r);
         a.divide(omega, omega, denominator);
-        if (a.zero(omega)) throw Failure{LMMC_NUMERIC_DOMAIN};
-        axpy(x, omega, z);
+        if (a.zero(omega)) return;
+        if (!update(omega, z) && !changed) {
+            termination = LMMC_NUMERIC_ITERATIVE_STAGNATION;
+            return;
+        }
         if (residual()) return;
         a.copy(previous, rho);
     }
@@ -144,6 +151,12 @@ void Work::gmres() {
             ++iterations;
             if (residual() || exhausted) return;
         }
+        std::size_t i = 0;
+        while (i < n && !a.compare(x[i], base[i])) ++i;
+        if (i == n) {
+            termination = LMMC_NUMERIC_ITERATIVE_STAGNATION;
+            return;
+        }
     }
 }
 
@@ -214,56 +227,117 @@ void Work::minres() {
     }
 }
 
-void Work::lsqr() {
-    Values u(a, m), v(a, n), w(a, n), av(a, m), atu(a, n), s(a, 11);
-    auto *alpha = s[0], *beta = s[1], *rhobar = s[2], *phibar = s[3];
+void Work::least_squares() {
+    const bool lsmr = problem.options.method == LMMC_NUMERIC_ITERATIVE_LSMR;
+    Values u(a, m), v(a, n), w(a, n), hbar(a, lsmr ? n : 0), s(a, lsmr ? 20 : 15);
+    auto *alpha = s[0], *beta = s[1], *diagonal = s[2], *rhs = s[3];
     auto *rho = s[4], *cs = s[5], *sn = s[6], *theta = s[7];
-    auto *phi = s[8], *scale = s[9], *temp = s[10];
-    a.copy(beta, constants[4]);
-    divide(u, r, beta);
-    apply(u, v, true);
-    norm(alpha, v);
-    if (a.zero(alpha)) return;
-    divide(v, v, alpha);
+    auto *scale = s[8], *temp = s[9], *inverse = s[10], *anorm = s[11];
+    auto *condition = s[12], *best_r = s[13], *best_ar = s[14];
+    divide(u, r, constants[4]);
+    divide(v, gradient, constants[6]);
+    a.divide(alpha, constants[6], constants[4]);
     w.copy(v, a);
-    a.copy(rhobar, alpha);
-    a.copy(phibar, beta);
+    a.copy(diagonal, alpha);
+    a.copy(rhs, lsmr ? constants[6] : constants[4]);
+    a.integer(inverse, 0);
+    a.copy(best_r, constants[4]);
+    a.copy(best_ar, constants[6]);
+    std::size_t stalled = 0;
     while (iterations < problem.options.maximum_iterations) {
-        apply(v, av);
+        // Golub-Kahan bidiagonalization. Reuse the residual workspaces between checks.
+        apply(v, ax);
         a.negate(scale, alpha);
-        axpy(av, scale, u);
-        norm(beta, av);
-        hypot(constants[5], constants[5], alpha);
-        hypot(constants[5], constants[5], beta);
+        axpy(ax, scale, u);
+        norm(beta, ax);
+        hypot(anorm, constants[5], alpha);
+        hypot(anorm, anorm, beta);
         a.integer(alpha, 0);
         if (!a.zero(beta)) {
-            divide(u, av, beta);
-            apply(u, atu, true);
+            divide(u, ax, beta);
+            apply(u, gradient, true);
             a.negate(scale, beta);
-            axpy(atu, scale, v);
-            norm(alpha, atu);
-            if (!a.zero(alpha)) divide(v, atu, alpha);
+            axpy(gradient, scale, v);
+            norm(alpha, gradient);
+            if (!a.zero(alpha)) divide(v, gradient, alpha);
         }
-        const bool exhausted = a.zero(alpha) || a.zero(beta);
-        hypot(rho, rhobar, beta);
+
+        // Paige-Saunders: QR of B and ||B||_F ||R^-1||_F from w/rho.
+        hypot(rho, diagonal, beta);
         if (a.zero(rho)) return;
-        a.divide(cs, rhobar, rho);
+        a.divide(cs, diagonal, rho);
         a.divide(sn, beta, rho);
         a.multiply(theta, sn, alpha);
-        a.multiply(rhobar, cs, alpha);
-        a.negate(rhobar, rhobar);
-        a.multiply(phi, cs, phibar);
-        a.multiply(phibar, sn, phibar);
-        a.divide(scale, phi, rho);
-        axpy(x, scale, w);
+        a.multiply(diagonal, cs, alpha);
+        norm(temp, w);
+        a.divide(temp, temp, rho);
+        hypot(inverse, inverse, temp);
+        a.multiply(condition, anorm, inverse);
+        a.divide(temp, constants[7], condition);
+        a.add(temp, constants[7], temp);
+        if (!a.compare(temp, constants[7])) {
+            termination = LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT;
+            return;
+        }
+
+        if (lsmr) {
+            // Fong-Saunders: a second QR on R^T minimizes ||A^T r||.
+            auto *previous = s[15];
+            auto *cbar = s[16], *sbar = s[17], *rhobar = s[18], *pivot = s[19];
+            if (!iterations) {
+                hbar.copy(w, a);
+                a.copy(pivot, rho);
+            } else {
+                a.divide(scale, rho, previous);
+                a.multiply(scale, scale, sbar);
+                a.divide(temp, rho, rhobar);
+                a.multiply(scale, scale, temp);
+                a.negate(scale, scale);
+                for (std::size_t i = 0; i < n; ++i) a.fma(hbar[i], scale, hbar[i], w[i]);
+                a.multiply(pivot, cbar, rho);
+            }
+            hypot(rhobar, pivot, theta);
+            if (a.zero(rhobar)) return;
+            a.divide(cbar, pivot, rhobar);
+            a.divide(sbar, theta, rhobar);
+            a.multiply(scale, cbar, rhs);
+            a.divide(scale, scale, rhobar);
+            a.multiply(rhs, sbar, rhs);
+            a.copy(previous, rho);
+        } else {
+            a.multiply(scale, cs, rhs);
+            a.multiply(rhs, sn, rhs);
+        }
+        a.negate(rhs, rhs);
+        a.divide(scale, scale, rho);
+        const bool changed = update(scale, lsmr ? hbar : w);
+        a.copy(constants[5], anorm);
+        a.copy(constants[8], condition);
         ++iterations;
-        if (residual() || stationary() || exhausted) return;
+        if (residual() || iterations == problem.options.maximum_iterations) return;
+        if (a.zero(alpha) || a.zero(beta)) {
+            // An exhausted bidiagonalization would be stationary in exact arithmetic.
+            termination = LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT;
+            return;
+        }
+
+        // A flat primal residual alone is common on inconsistent systems.
+        ++stalled;
+        if (a.compare(constants[4], best_r) < 0) {
+            a.copy(best_r, constants[4]);
+            stalled = 0;
+        }
+        if (a.compare(constants[6], best_ar) < 0) {
+            a.copy(best_ar, constants[6]);
+            stalled = 0;
+        }
+        if (!changed || stalled >= std::min(m, n)) {
+            termination = LMMC_NUMERIC_ITERATIVE_STAGNATION;
+            return;
+        }
         a.divide(scale, theta, rho);
         a.negate(scale, scale);
-        for (std::size_t i = 0; i < n; ++i) {
-            a.fma(temp, scale, w[i], v[i]);
-            a.copy(w[i], temp);
-        }
+        for (std::size_t i = 0; i < n; ++i) a.fma(w[i], scale, w[i], v[i]);
     }
 }
 

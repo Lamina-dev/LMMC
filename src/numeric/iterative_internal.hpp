@@ -21,12 +21,13 @@ struct Work {
     const lmmc_numeric_iterative_problem_t &problem;
     std::uint32_t &status;
     std::size_t m, n, iterations = 0;
-    Values entries, b, x, r, ax, gradient, normalized, constants, scratch;
+    lmmc_numeric_iterative_termination_t termination = LMMC_NUMERIC_ITERATIVE_BREAKDOWN;
+    Values entries, b, x, r, ax, gradient, constants, scratch;
     std::vector<const D *, Allocator<const D *>> inputs;
     std::vector<D *, Allocator<D *>> outputs;
     Preconditioner preconditioner;
     // constants: absolute/relative tolerances, stopping threshold, initial/final
-    // residual norms, Golub-Kahan norm estimate, zero, one.
+    // residual norms, operator norm estimate, normal residual norm, one, condition estimate.
     Work(Arithmetic &arithmetic, const lmmc_numeric_iterative_problem_t &input,
          std::uint32_t &working_status, std::size_t rows, std::size_t columns);
     void range() const;
@@ -37,12 +38,12 @@ struct Work {
     void axpy(Values &out, const D *scale, const Values &input);
     void divide(Values &out, const Values &input, const D *scale);
     bool residual();
-    bool stationary();
+    bool update(const D *scale, const Values &direction);
     void cg();
     void bicgstab();
     void gmres();
     void minres();
-    void lsqr();
+    void least_squares();
 };
 
 void load(Arithmetic &a, D *out, lmmc_numeric_real_view_t value);

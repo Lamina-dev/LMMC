@@ -29,6 +29,8 @@ public:
                    std::size_t maximum, std::size_t &iterations);
     void schur(Values &h, Values &real, Values &imaginary,
                std::size_t maximum, std::size_t &iterations);
+    void qz(Values &h, Values &t, Values &q, Values &z,
+            std::size_t maximum, std::size_t &iterations);
     void vectors(const Values &matrix, const Values &real, const Values &imaginary,
                  Values &vr, Values &vi);
 private:
@@ -37,6 +39,8 @@ private:
     void right(Values &h, std::size_t first, std::size_t count, std::size_t rows);
     void pair(const Values &h, std::size_t k, Values &real, Values &imaginary);
     void francis(Values &h, std::size_t low, std::size_t end, std::size_t stalled);
+    std::size_t qz_shift(const Values &h, const Values &t, std::size_t low,
+                         std::size_t end, std::size_t stalled);
 };
 
 } // namespace lmmc::numeric::eigen

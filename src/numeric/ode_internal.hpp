@@ -16,7 +16,13 @@ public:
     const lmmc_numeric_ode_request_t &request;
     lmmc_numeric_ode_result_t &result;
     std::size_t dimension() const noexcept { return request.dimension; }
+    Arithmetic aligned(const D *base, const D *offset, const D *factor = nullptr);
+    void update(D *out, const D *state, const D *increment, const D *scale = nullptr);
+    void check_increment(const D *before, const D *after, const D *increment);
     void rhs(const D *time, const Values &state, Values &output);
+    void event(const D *time, const Values &state, Values &output) {
+        evaluate(request.event, time, state, output, result.event_evaluations);
+    }
     void jacobian(const D *time, const Values &state, const Values &base_rhs, Values &output);
     void time_derivative(const D *time, const Values &state, const Values &base_rhs, Values &output);
     /* False denotes positive error with zero relative-only scale. */
@@ -25,6 +31,7 @@ private:
     void evaluate(lmmc_numeric_ode_callback_t callback, const D *time,
                   const Values &state, Values &output, std::size_t &counter);
     void difference_step(D *out, const D *value);
+    lmmc_numeric_context_t clock_context_;
     std::vector<const D *, Allocator<const D *>> inputs_;
     std::vector<D *, Allocator<D *>> outputs_;
     Decimal poison_;
@@ -38,10 +45,11 @@ private:
 class Stepper {
 public:
     virtual ~Stepper() = default;
+    virtual const Values *initial_rhs() const { return nullptr; }
     /* Writes a complete candidate and (for adaptive methods) local error.
-     * False reports failed Newton convergence; accepted inputs stay unchanged. */
-    virtual bool advance(const D *time, const Values &state, const D *step,
-                         const D *end, Values &next, Values &error) = 0;
+     * A failed stage leaves the accepted inputs unchanged. */
+    virtual lmmc_numeric_ode_stop_t advance(const D *time, const Values &state, const D *step,
+                                           const D *end, Values &next, Values &error) = 0;
 };
 std::unique_ptr<Stepper> explicit_stepper(Problem &problem);
 std::unique_ptr<Stepper> implicit_stepper(Problem &problem);
