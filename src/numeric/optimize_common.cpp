@@ -16,13 +16,13 @@ Problem::Problem(Arithmetic &arithmetic, const lmmc_numeric_optimize_request_t &
       inputs_(input.dimension, nullptr, Allocator<const D *>(a.context().allocator)),
       outputs_(Allocator<D *>(a.context().allocator)), poison_(a.make()), scratch_(a, 5),
       difference_state_(a, differences(input) ? input.dimension : 0),
-      difference_value_(a, differences(input) ? input.dimension : 0) {
+      difference_value_(a, differences(input) ? output.residual_count : 0) {
     std::uint32_t flags = 0;
     const auto ok = lmmc_decimal_set_text_exact_q(poison_.get(), "NaN", 3, &flags);
     a.check(ok, flags);
     const bool supplied = (input.method == LMMC_NUMERIC_OPTIMIZE_NEWTON ||
         input.method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT) && input.jacobian;
-    outputs_.reserve(supplied ? input.dimension * input.dimension : input.dimension);
+    outputs_.reserve(supplied ? input.dimension * output.residual_count : output.residual_count);
     if (differences(input)) {
         difference_scale_ = a.make();
         char text[48];
@@ -46,10 +46,7 @@ void Problem::evaluate(lmmc_numeric_optimize_callback_t callback, const Values &
     if (counter == std::numeric_limits<std::size_t>::max()) throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
     ++counter;
     const auto code = callback(inputs_.data(), size(), outputs_.data(), output.size(), request.user, &a.context());
-    const auto value = enum_value(code);
-    if (value > LMMC_NUMERIC_INTERNAL_INVARIANT)
-        throw Failure{LMMC_NUMERIC_INTERNAL_INVARIANT};
-    if (code != LMMC_NUMERIC_OK) throw Failure{code};
+    callback_checked(code);
     a.execution.step(0);
     for (std::size_t i = 0; i < output.size(); ++i) a.finite(output[i]);
 }
@@ -71,6 +68,12 @@ void Problem::jacobian(const Values &state, const Values &base, Values &matrix) 
     auto scale = scratch_[0], one = scratch_[1], increment = scratch_[2], numerator = scratch_[3];
     a.integer(one, 1);
     for (std::size_t j = 0; j < size(); ++j) {
+        const auto lower = request.lower_bounds ? request.lower_bounds[j] : nullptr;
+        const auto upper = request.upper_bounds ? request.upper_bounds[j] : nullptr;
+        if (lower && upper && !a.compare(lower, upper)) {
+            for (std::size_t i = 0; i < base.size(); ++i) a.integer(matrix[i * size() + j], 0);
+            continue;
+        }
         a.abs(scale, state[j]);
         if (a.compare(scale, one) < 0) a.copy(scale, one);
         a.multiply(scale, scale, difference_scale_.get());
@@ -88,12 +91,23 @@ void Problem::jacobian(const Values &state, const Values &base, Values &matrix) 
             a.check(ok, flags & ~static_cast<std::uint32_t>(LMMC_DECIMAL_OVERFLOW));
             if (lmmc_decimal_kind(difference_state_[j]) != LMMC_DECIMAL_FINITE) continue;
             a.finite(difference_state_[j]);
+            if (upper && a.compare(difference_state_[j], upper) > 0) {
+                // Prefer a full backward probe over a tiny gap to the upper bound.
+                if (!attempt && (!lower || a.compare(state[j], lower) > 0)) {
+                    if (!lower) continue;
+                    a.subtract(increment, state[j], lower);
+                    a.subtract(numerator, upper, state[j]);
+                    if (a.compare(increment, numerator) > 0) continue;
+                }
+                a.copy(difference_state_[j], upper);
+            }
+            if (lower && a.compare(difference_state_[j], lower) < 0) a.copy(difference_state_[j], lower);
             a.subtract(increment, difference_state_[j], state[j]);
             if (!Arithmetic::zero(increment)) { found = true; break; }
         }
         if (!found) throw Stopped{LMMC_NUMERIC_OPTIMIZE_ROUNDOFF_LIMIT};
         function(difference_state_, difference_value_);
-        for (std::size_t i = 0; i < size(); ++i) {
+        for (std::size_t i = 0; i < base.size(); ++i) {
             a.subtract(numerator, difference_value_[i], base[i]);
             a.divide(matrix[i * size() + j], numerator, increment);
         }

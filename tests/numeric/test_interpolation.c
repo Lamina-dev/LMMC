@@ -272,6 +272,12 @@ static int precision_range_and_validation(void) {
     result = lmmc_numeric_interpolate_q(&r, &f.context);
     CHECK(result.code == LMMC_NUMERIC_OK && near(lmmc_numeric_array_get(result.array, 0), "0.333333333333333", "0"));
     lmmc_numeric_array_delete(result.array);
+    x[1] = number(&f, "1");
+    y[0] = number(&f, "1e40"); y[1] = x[0];
+    q[0] = number(&f, "0.9999999999999999999999999999999999999999");
+    result = lmmc_numeric_interpolate_q(&r, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && near(lmmc_numeric_array_get(result.array, 0), "1", "0"));
+    lmmc_numeric_array_delete(result.array);
     x[0] = number(&f, "-1e1000"); x[1] = number(&f, "1e1000");
     y[0] = number(&f, "-1e1000"); y[1] = number(&f, "1e1000"); q[0] = number(&f, "0");
     result = lmmc_numeric_interpolate_q(&r, &f.context);

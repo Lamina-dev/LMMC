@@ -175,7 +175,7 @@ extern "C" lmmc_numeric_array_result_t lmmc_numeric_interpolate_q(
         } else {
             const auto segments = r.count - 1;
             const bool cubic = r.method != LMMC_NUMERIC_INTERPOLATION_LINEAR;
-            Values h(a, segments), slopes(a, segments), b(a, cubic ? segments : 0);
+            Values h(a, segments), slopes(a, segments), b(a, cubic ? r.count : 0);
             Values c(a, cubic ? segments : 0), d(a, cubic ? segments : 0);
             for (std::size_t i = 0; i < segments; ++i) {
                 a.subtract(h[i], r.x[i + 1], r.x[i]);
@@ -190,11 +190,22 @@ extern "C" lmmc_numeric_array_result_t lmmc_numeric_interpolate_q(
                 else if (a.compare(r.queries[q], r.x[i + 1]) == 0) a.copy(scratch[1], r.y[i + 1]);
                 else {
                     a.subtract(scratch[0], r.queries[q], r.x[i]);
+                    a.subtract(scratch[2], r.x[i + 1], r.queries[q]);
+                    // Anchor at the nearer sample: q-x[i] may round to h[i].
+                    const bool right = a.compare(scratch[0], scratch[2]) > 0;
+                    const auto anchor = right ? i + 1 : i;
+                    if (right) a.negate(scratch[0], scratch[2]);
                     if (cubic) {
-                        a.fma(scratch[1], scratch[0], d[i], c[i]);
-                        a.fma(scratch[1], scratch[0], scratch[1], b[i]);
+                        if (right) {
+                            // Translating a cubic by h changes c to c+3hd.
+                            a.add(scratch[2], h[i], h[i]);
+                            a.add(scratch[2], scratch[2], h[i]);
+                            a.fma(scratch[2], scratch[2], d[i], c[i]);
+                        }
+                        a.fma(scratch[1], scratch[0], d[i], right ? scratch[2] : c[i]);
+                        a.fma(scratch[1], scratch[0], scratch[1], b[anchor]);
                     } else a.copy(scratch[1], slopes[i]);
-                    a.fma(scratch[1], scratch[0], scratch[1], r.y[i]);
+                    a.fma(scratch[1], scratch[0], scratch[1], r.y[anchor]);
                 }
                 output.round(result->values[q], scratch[1]);
             }

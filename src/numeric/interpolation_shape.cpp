@@ -26,9 +26,9 @@ void endpoint(Arithmetic &a, D *out, const D *h1, const D *h2,
 } // namespace
 
 void shape(Arithmetic &a, const lmmc_numeric_interpolation_request_t &r,
-    const Values &h, const Values &slopes, Values &b, Values &c, Values &d) {
+    const Values &h, const Values &slopes, Values &derivative, Values &c, Values &d) {
     const auto n = r.count;
-    Values derivative(a, n), t(a, 4), constants(a, 3);
+    Values t(a, 4), constants(a, 3);
     auto *two = constants[0], *three = constants[1], *zero = constants[2];
     a.integer(two, 2); a.integer(three, 3); a.integer(zero, 0);
     if (r.method == LMMC_NUMERIC_INTERPOLATION_PCHIP) {
@@ -74,7 +74,6 @@ void shape(Arithmetic &a, const lmmc_numeric_interpolation_request_t &r,
         }
     }
     for (std::size_t i = 0; i + 1 < n; ++i) {
-        a.copy(b[i], derivative[i]);
         a.multiply(t[0], three, slopes[i]);
         a.multiply(t[1], two, derivative[i]);
         a.subtract(t[0], t[0], t[1]);

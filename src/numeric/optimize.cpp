@@ -29,7 +29,7 @@ void positive(const D *value, Arithmetic &a, bool zero_allowed) {
     invalid((lmmc_decimal_sign(value) && !Arithmetic::zero(value)) ||
         (!zero_allowed && Arithmetic::zero(value)));
 }
-void validate(const lmmc_numeric_optimize_request_t *request, Arithmetic &a) {
+std::size_t validate(const lmmc_numeric_optimize_request_t *request, Arithmetic &a) {
     invalid(!request);
     const auto &r = *request;
     const auto &o = r.options;
@@ -38,13 +38,16 @@ void validate(const lmmc_numeric_optimize_request_t *request, Arithmetic &a) {
         !r.dimension || !r.initial_state || !o.maximum_iterations);
     const bool minimizer = r.method == LMMC_NUMERIC_OPTIMIZE_LBFGS ||
         r.method == LMMC_NUMERIC_OPTIMIZE_GRADIENT_DESCENT;
+    const bool lm = r.method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT;
+    invalid(!lm && (r.lower_bounds || r.upper_bounds || r.residual_count || r.residual_size));
+    invalid(r.residual_count && r.residual_size);
     invalid(minimizer ? (!r.objective || !r.gradient) : !r.function);
     invalid((minimizer || r.method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT) && !o.maximum_trials);
     invalid(r.method == LMMC_NUMERIC_OPTIMIZE_LBFGS && !o.lbfgs_memory);
     // Validate each borrowed or owned array against its representable extent.
     extent(r.dimension, sizeof(const D *));
     extent(r.dimension, sizeof(Decimal));
-    if (!minimizer) extent(product(r.dimension, r.dimension), sizeof(Decimal));
+    if (!minimizer && !lm) extent(product(r.dimension, r.dimension), sizeof(Decimal));
     if (r.method == LMMC_NUMERIC_OPTIMIZE_LBFGS) {
         extent(product(o.lbfgs_memory, r.dimension), sizeof(Decimal));
         extent(o.lbfgs_memory, sizeof(Decimal));
@@ -54,8 +57,28 @@ void validate(const lmmc_numeric_optimize_request_t *request, Arithmetic &a) {
     auto one = a.make();
     a.integer(one.get(), 1);
     invalid(a.compare(o.relative_tolerance, one.get()) >= 0);
-    if (r.method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT) positive(o.initial_damping, a, false);
-    for (std::size_t i = 0; i < r.dimension; ++i) a.finite(r.initial_state[i]);
+    if (lm) positive(o.initial_damping, a, false);
+    for (std::size_t i = 0; i < r.dimension; ++i) {
+        a.finite(r.initial_state[i]);
+        if (r.lower_bounds) {
+            a.finite(r.lower_bounds[i]);
+            invalid(a.compare(r.initial_state[i], r.lower_bounds[i]) < 0);
+        }
+        if (r.upper_bounds) {
+            a.finite(r.upper_bounds[i]);
+            invalid(a.compare(r.initial_state[i], r.upper_bounds[i]) > 0);
+        }
+    }
+    if (!lm) return r.dimension;
+    auto m = r.residual_count ? r.residual_count : r.dimension;
+    if (r.residual_size) {
+        m = 0;
+        const auto code = r.residual_size(r.initial_state, r.dimension, &m, r.user, &a.context());
+        callback_checked(code);
+        invalid(!m);
+    }
+    extent(product(m, r.dimension), sizeof(lmmc_numeric_real_view_t));
+    return m;
 }
 lmmc_numeric_optimize_solution_t *create_solution(Arithmetic &a,
     const lmmc_numeric_optimize_request_t &request) {
@@ -74,7 +97,7 @@ lmmc_numeric_optimize_result_t lmmc_numeric_optimize_q(
     lmmc_numeric_optimize_result_t result{};
     try {
         Arithmetic a(context, result.status);
-        validate(request, a);
+        result.residual_count = validate(request, a);
         result.solution = create_solution(a, *request);
         result.dimension = request->dimension;
         Problem problem(a, *request, result);

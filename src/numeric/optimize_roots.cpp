@@ -44,17 +44,16 @@ void roots(Problem &p, lmmc_numeric_optimize_solution_t &solution) {
         linear.solve(rhs, direction);
         if (!p.advance(trial, solution.state, direction, nullptr))
             throw Stopped{LMMC_NUMERIC_OPTIMIZE_ROUNDOFF_LIMIT};
+        p.function(trial, rhs);
+        p.norm(norm.get(), rhs);
         if (broyden) {
             for (std::size_t i = 0; i < n; ++i) a.subtract(direction[i], trial[i], solution.state[i]);
             old_value.swap(value);
         }
         solution.state.swap(trial);
-        solution.has_residual = false;
+        value.swap(rhs);
         ++p.result.iterations;
-        p.function(solution.state, value);
-        p.norm(norm.get(), value);
         solution.residual.swap(norm);
-        solution.has_residual = true;
     }
 }
 } // namespace lmmc::numeric::optimize

@@ -35,17 +35,23 @@ public:
         if (bracketed) {
             a.copy(lower.get(), q.lower); a.copy(upper.get(), q.upper);
             evaluate(lower.get());
-            if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
-            if (a.compare(lower.get(), upper.get()) == 0)
+            if (Arithmetic::zero(last.f.get())) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
+            if (a.compare(lower.get(), upper.get()) == 0) {
+                if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
                 throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
+            }
             a.copy(f_lower.get(), last.f.get());
             evaluate(upper.get());
-            if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
+            if (Arithmetic::zero(last.f.get())) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
             if (sign(f_lower.get()) == sign(last.f.get()))
                 throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
         }
         if (q.method != LMMC_NUMERIC_ROOT_BISECTION) {
             evaluate(q.initial);
+            if (q.relative_residual) {
+                residual_limit = a.make();
+                a.multiply(residual_limit.get(), q.residual_tolerance, last.residual.get());
+            }
             if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
             if (q.method == LMMC_NUMERIC_ROOT_SECANT) {
                 a.copy(previous.get(), last.x.get());
@@ -53,6 +59,7 @@ public:
                 evaluate(q.second_initial);
                 if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
             } else if (bracketed) tighten();
+            if (!bracketed) checkpoint();
         }
         while (out.iterations < q.maximum_iterations) {
             a.execution.step();
@@ -71,14 +78,15 @@ public:
             evaluate(x.get());
             if (residual_met()) return finish(LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
             step_tolerance();
-            if (q.method == LMMC_NUMERIC_ROOT_BISECTION) {
+            if (bracketed) {
                 // Bound the distance to either endpoint without forming the full width.
                 a.subtract(t.get(), last.x.get(), lower.get());
                 a.subtract(u.get(), upper.get(), last.x.get());
                 if (a.compare(t.get(), tolerance.get()) <= 0 &&
                     a.compare(u.get(), tolerance.get()) <= 0)
                     return finish(LMMC_NUMERIC_ROOT_BRACKET_TOLERANCE);
-            } else {
+            }
+            if (q.method != LMMC_NUMERIC_ROOT_BISECTION) {
                 a.subtract(step.get(), last.x.get(), previous.get());
                 a.abs(step.get(), step.get());
                 if (Arithmetic::zero(step.get())) return finish(LMMC_NUMERIC_ROOT_ROUNDOFF_LIMIT);
@@ -88,6 +96,12 @@ public:
                     return finish(LMMC_NUMERIC_ROOT_STEP_SIZE_LIMIT);
             }
             if (bracketed) tighten();
+            else {
+                if (a.compare(last.x.get(), lower.get()) == 0 &&
+                    (q.method != LMMC_NUMERIC_ROOT_SECANT || a.compare(previous.get(), upper.get()) == 0))
+                    return finish(LMMC_NUMERIC_ROOT_STAGNATION);
+                if (out.iterations >= 2 && !(out.iterations & (out.iterations - 1))) checkpoint();
+            }
         }
         finish(LMMC_NUMERIC_ROOT_ITERATION_LIMIT);
     }
@@ -101,6 +115,7 @@ private:
     std::optional<ScalarFunction> derivative_function;
     Decimal x, f, residual, lower, upper, f_lower, previous, f_previous, derivative;
     Decimal t, u, v, step, tolerance, zero, one, half;
+    Decimal residual_limit;
     bool bracketed = false;
 
     int sign(const D *value) { return a.compare(value, zero.get()); }
@@ -157,11 +172,14 @@ private:
         last.present = true;
     }
 
-    bool residual_met() { return a.compare(last.residual.get(), q.residual_tolerance) <= 0; }
+    bool residual_met() {
+        return a.compare(last.residual.get(), residual_limit.get() ? residual_limit.get() : q.residual_tolerance) <= 0;
+    }
 
     void finish(lmmc_numeric_root_stop_t stop) {
         out.stop = stop;
-        out.code = stop <= LMMC_NUMERIC_ROOT_STEP_TOLERANCE ? LMMC_NUMERIC_OK : LMMC_NUMERIC_NONCONVERGENCE;
+        out.code = stop == LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE || stop == LMMC_NUMERIC_ROOT_BRACKET_TOLERANCE
+            ? LMMC_NUMERIC_OK : LMMC_NUMERIC_NONCONVERGENCE;
     }
 
     void step_tolerance() {
@@ -197,6 +215,12 @@ private:
         } else a.copy(upper.get(), last.x.get());
     }
 
+    // Unbracketed methods reuse the bounds for Brent's power-of-two cycle test.
+    void checkpoint() {
+        a.copy(lower.get(), last.x.get());
+        if (q.method == LMMC_NUMERIC_ROOT_SECANT) a.copy(upper.get(), previous.get());
+    }
+
     lmmc_numeric_root_stop_t newton() {
         auto stop = LMMC_NUMERIC_ROOT_DERIVATIVE_LIMIT;
         bool usable = true;
@@ -211,7 +235,8 @@ private:
                 a.subtract(v.get(), last.x.get(), step.get());
                 usable = a.compare(u.get(), last.x.get()) > 0 && a.compare(v.get(), last.x.get()) < 0;
                 if (usable && bracketed)
-                    usable = a.compare(v.get(), lower.get()) >= 0 && a.compare(u.get(), upper.get()) <= 0;
+                    // Tightening puts the current iterate at one end of the live bracket.
+                    usable = a.compare(v.get(), q.lower) >= 0 && a.compare(u.get(), q.upper) <= 0;
             } catch (const Failure &failure) {
                 if (!bracketed || failure.code != LMMC_NUMERIC_RANGE) throw;
                 usable = false;
@@ -256,6 +281,16 @@ private:
     bool secant() {
         a.abs(t.get(), f_previous.get());
         a.abs(u.get(), last.f.get());
+        // For nearby ordinates, normalizing before subtraction loses the slope.
+        if (sign(f_previous.get()) == sign(last.f.get()) && sign(previous.get()) == sign(last.x.get())) {
+            a.subtract(derivative.get(), f_previous.get(), last.f.get());
+            if (Arithmetic::zero(derivative.get())) return false;
+            const bool first = a.compare(t.get(), u.get()) < 0;
+            a.divide(t.get(), first ? f_previous.get() : last.f.get(), derivative.get());
+            a.subtract(u.get(), last.x.get(), previous.get());
+            a.fma(x.get(), u.get(), t.get(), first ? previous.get() : last.x.get());
+            return true;
+        }
         if (a.compare(t.get(), u.get()) < 0) a.copy(t.get(), u.get());
         a.divide(u.get(), f_previous.get(), t.get());
         a.divide(v.get(), last.f.get(), t.get());

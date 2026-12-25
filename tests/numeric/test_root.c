@@ -262,12 +262,14 @@ static int stopping(void) {
         f.request.residual_tolerance = f.zero;
         f.request.absolute_step_tolerance = f.one;
         result = lmmc_numeric_root_q(&f.request, &f.context);
-        CHECK(result.code == LMMC_NUMERIC_OK && result.iterations == 1);
+        CHECK(result.code == (m == LMMC_NUMERIC_ROOT_BISECTION ? LMMC_NUMERIC_OK : LMMC_NUMERIC_NONCONVERGENCE));
+        CHECK(result.iterations == 1 && !equal(result.absolute_residual, "0"));
         CHECK(result.stop == (m == LMMC_NUMERIC_ROOT_BISECTION ? LMMC_NUMERIC_ROOT_BRACKET_TOLERANCE : LMMC_NUMERIC_ROOT_STEP_TOLERANCE));
         CHECK(consistent(&f, result)); release(result);
         f.request.absolute_step_tolerance = f.zero; f.request.relative_step_tolerance = f.one;
         result = lmmc_numeric_root_q(&f.request, &f.context);
-        CHECK(result.code == LMMC_NUMERIC_OK && result.iterations == 1);
+        CHECK(result.code == (m == LMMC_NUMERIC_ROOT_BISECTION ? LMMC_NUMERIC_OK : LMMC_NUMERIC_NONCONVERGENCE));
+        CHECK(result.iterations == 1 && consistent(&f, result));
         release(result); clear(&f);
     }
     {
@@ -306,6 +308,12 @@ static int brackets_and_scale(void) {
         f.request.initial = f.two; f.request.second_initial = f.three;
         result = lmmc_numeric_root_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && equal(result.root, "1"));
+        release(result);
+        f.request.initial = own(&f, "1e80");
+        f.request.second_initial = own(&f, "1.0000000000000000000000000000000000000001e80");
+        f.request.maximum_iterations = 1;
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && equal(result.root, "1") && consistent(&f, result));
         release(result); clear(&f);
     }
     for (i = 0; i < 3; ++i) {
@@ -331,6 +339,30 @@ static int brackets_and_scale(void) {
         result = lmmc_numeric_root_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_INVALID_ARGUMENT && result.function_evaluations == 1);
         CHECK(equal(result.root, "2") && equal(result.function_value, "1"));
+        release(result); clear(&f);
+    }
+    for (i = 0; i < 2; ++i) {
+        fixture f;
+        lmmc_numeric_root_result_t result;
+        init(&f, i ? LMMC_NUMERIC_ROOT_NEWTON : LMMC_NUMERIC_ROOT_BISECTION, 30);
+        f.equation = 2;
+        f.scale = own(&f, "1e-15");
+        f.request.lower = f.request.initial = f.two;
+        f.request.upper = f.three;
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_INVALID_ARGUMENT && result.function_evaluations == 2);
+        CHECK(equal(result.root, "3") && equal(result.absolute_residual, "2e-15"));
+        release(result);
+        f.request.lower = f.request.initial = f.zero;
+        f.request.upper = f.one;
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.iterations == 0 && equal(result.root, "1"));
+        CHECK(equal(result.absolute_residual, "0") && result.function_evaluations == 2);
+        release(result);
+        f.request.upper = f.zero;
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.function_evaluations == 1);
+        CHECK(result.stop == LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE && equal(result.absolute_residual, "1e-15"));
         release(result); clear(&f);
     }
     for (i = 0; i < 2; ++i) {
@@ -383,6 +415,17 @@ static int roundoff(void) {
         result = lmmc_numeric_root_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_ROOT_ROUNDOFF_LIMIT);
         CHECK(result.function_evaluations == 1 && equal(result.root, "1"));
+        release(result); clear(&f);
+    }
+    {
+        fixture f;
+        lmmc_numeric_root_result_t result;
+        init(&f, LMMC_NUMERIC_ROOT_NEWTON, 30);
+        f.equation = 3;
+        f.request.initial = f.zero;
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_ROOT_STAGNATION);
+        CHECK(result.iterations == 2 && equal(result.root, "0") && consistent(&f, result));
         release(result); clear(&f);
     }
     return 1;
@@ -535,13 +578,28 @@ static int safeguards_and_arguments(void) {
         f.request.initial = mode % 2 ? f.request.upper : f.request.lower;
         f.request.derivative = NULL;
         f.watch_lower = f.request.lower; f.watch_upper = f.request.upper;
+        f.request.derivative_step = f.three; /* No centered probe fits the domain. */
         result = lmmc_numeric_root_q(&f.request, &f.context);
         CHECK(result.code == LMMC_NUMERIC_OK && result.stop == LMMC_NUMERIC_ROOT_RESIDUAL_TOLERANCE);
         CHECK(!f.outside && result.derivative_evaluations == 0 && result.iterations == 2);
         CHECK(equal(result.root, "1") && equal(result.function_value, "0") && equal(result.absolute_residual, "0"));
         CHECK(consistent(&f, result));
+        release(result);
+        f.request.derivative_step = own(&f, "1e-4");
+        result = lmmc_numeric_root_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && !f.outside && consistent(&f, result));
+        CHECK(compare(result.absolute_residual, f.request.residual_tolerance) <= 0);
         release(result); clear(&f);
     }
+    init(&f, LMMC_NUMERIC_ROOT_NEWTON, 30);
+    f.equation = 2; f.request.derivative = NULL;
+    f.watch_lower = f.request.lower = f.zero;
+    f.watch_upper = f.request.upper = f.three;
+    f.request.initial = own(&f, "1.5"); f.request.maximum_iterations = 1;
+    result = lmmc_numeric_root_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && !f.outside && equal(result.root, "1"));
+    CHECK(result.function_evaluations == 6 && consistent(&f, result));
+    release(result); clear(&f);
     for (mode = 0; mode < 11; ++mode) {
         init(&f, LMMC_NUMERIC_ROOT_NEWTON, 15);
         switch (mode) {

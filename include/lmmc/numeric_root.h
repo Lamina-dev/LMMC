@@ -27,7 +27,8 @@ typedef enum lmmc_numeric_root_stop {
     LMMC_NUMERIC_ROOT_SECANT_LIMIT,
     LMMC_NUMERIC_ROOT_ROUNDOFF_LIMIT,
     LMMC_NUMERIC_ROOT_EXECUTION_FAILURE,
-    LMMC_NUMERIC_ROOT_STEP_SIZE_LIMIT
+    LMMC_NUMERIC_ROOT_STEP_SIZE_LIMIT,
+    LMMC_NUMERIC_ROOT_STAGNATION
 } lmmc_numeric_root_stop_t;
 
 /* All inputs are borrowed for the synchronous call. Bisection requires finite
@@ -40,12 +41,16 @@ typedef enum lmmc_numeric_root_stop {
  * minimum_derivative are finite nonnegative magnitudes. The step criterion is
  * max(absolute_step_tolerance, relative_step_tolerance*abs(current)) by default.
  * STEP_SUM_WITH_UNIT_SCALE uses absolute+relative*max(1,abs(current)).
+ * For Newton and secant, relative_residual scales the residual threshold
+ * by |f(initial)|. An initial zero is always accepted.
  * Optional minimum_step is finite nonnegative and stops Newton/secant on a
  * strictly smaller step, after tolerance tests, without marking convergence.
  * Newton uses the optional derivative callback; otherwise derivative_step is
  * a positive centered finite-difference increment, scaled by max(1,abs(x)).
+ * Probes stay inside the original bracket; updates use the tightened bracket.
  * maximum_iterations counts attempted updates. Each stopping criterion is
- * reported explicitly; step tolerance describes an iterate change. */
+ * reported explicitly; step tolerance describes an iterate change.
+ * STAGNATION denotes a repeated unbracketed iteration state. */
 typedef struct lmmc_numeric_root_request {
     lmmc_numeric_root_method_t method;
     lmmc_numeric_scalar_callback_t function;
@@ -63,12 +68,15 @@ typedef struct lmmc_numeric_root_request {
     size_t maximum_iterations;
     const lmmc_decimal_t *minimum_step;
     lmmc_numeric_root_step_tolerance_t step_tolerance;
+    int relative_residual;
 } lmmc_numeric_root_request_t;
 
 /* Each non-NULL Decimal is owned and must be deleted with decimal_delete,
  * including on failure. The three value fields publish one completed function
  * evaluation atomically. Numerical limits use NONCONVERGENCE and retain that
  * estimate; execution failures retain the same completed estimate when present.
+ * Only residual and bracket tolerance give OK. A small Newton or secant
+ * displacement alone returns NONCONVERGENCE with STEP_TOLERANCE.
  * Callback and arithmetic Decimal conditions accumulate in status. */
 typedef struct lmmc_numeric_root_result {
     lmmc_numeric_code_t code;

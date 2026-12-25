@@ -125,5 +125,8 @@ void spline(Arithmetic &a, const lmmc_numeric_interpolation_request_t &r,
         a.multiply(t[0], h[i], t[0]); a.divide(t[0], t[0], six);
         a.subtract(b[i], slopes[i], t[0]);
     }
+    a.fma(t[0], two, moments[last], moments[last - 1]);
+    a.multiply(t[0], h[last - 1], t[0]); a.divide(t[0], t[0], six);
+    a.add(b[last], slopes[last - 1], t[0]);
 }
 } // namespace lmmc::numeric::interpolation

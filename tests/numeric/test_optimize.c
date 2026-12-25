@@ -48,7 +48,7 @@ static int near(const lmmc_decimal_t *value, const char *text, const char *bound
 
 enum { IDENTITY, SQUARE, POSITIVE_SQUARE, COUPLED, QUADRATIC, ROSENBROCK, ABSOLUTE, CONSTANT };
 enum { FUNCTION, JACOBIAN, OBJECTIVE, GRADIENT };
-enum { NONLINEAR = 8, STALLED };
+enum { NONLINEAR = 8, STALLED, FIT };
 typedef struct callbacks {
     int model, fail_kind, unwritten, nonfinite;
     size_t fail_at, calls[4];
@@ -81,8 +81,9 @@ static lmmc_numeric_code_t evaluate(int kind, const lmmc_decimal_t *const *x, si
     size_t i;
     lmmc_numeric_code_t code = LMMC_NUMERIC_OK;
     lmmc_decimal_t *t[4] = {NULL, NULL, NULL, NULL};
+    const size_t m = c->model == FIT ? 2 : n;
     ++c->calls[kind];
-    if (context->decimal.precision != c->precision || count != (kind == JACOBIAN ? n * n : kind == OBJECTIVE ? 1 : n))
+    if (context->decimal.precision != c->precision || count != (kind == JACOBIAN ? m * n : kind == OBJECTIVE ? 1 : m))
         return LMMC_NUMERIC_INTERNAL_INVARIANT;
     if (c->expected_initial && !c->initial_seen) {
         if (compare(x[0], c->expected_initial)) return LMMC_NUMERIC_INTERNAL_INVARIANT;
@@ -98,7 +99,19 @@ static lmmc_numeric_code_t evaluate(int kind, const lmmc_decimal_t *const *x, si
         t[i] = lmmc_decimal_new(&context->allocator, &status);
         if (!t[i]) { code = LMMC_NUMERIC_ALLOCATION_FAILURE; goto done; }
     }
-    if (kind == FUNCTION) {
+    if (c->model == FIT) {
+        if (n != 1 || compare(x[0], c->zero) < 0 || compare(x[0], c->scale) > 0) {
+            code = LMMC_NUMERIC_DOMAIN;
+            goto done;
+        }
+        if (kind == FUNCTION) {
+            OP(lmmc_decimal_subtract_q(out[0], x[0], c->one, &context->decimal, &status));
+            OP(lmmc_decimal_subtract_q(out[1], x[0], c->three, &context->decimal, &status));
+        } else {
+            OP(lmmc_decimal_copy_q(out[0], c->one, &status));
+            OP(lmmc_decimal_copy_q(out[1], c->one, &status));
+        }
+    } else if (kind == FUNCTION) {
         for (i = 0; i < n; ++i) {
             if (c->model == CONSTANT) OP(lmmc_decimal_copy_q(out[i], c->one, &status));
             else if (c->model == NONLINEAR) {
@@ -260,11 +273,23 @@ static int root_final_states(void) {
         CHECK(result.stop == LMMC_NUMERIC_OPTIMIZE_SINGULAR_JACOBIAN && result.iterations == 0);
         CHECK(near(lmmc_numeric_optimize_residual(result.solution), "1", "0"));
         lmmc_numeric_optimize_solution_delete(result.solution);
-        c.model = IDENTITY; c.fail_kind = FUNCTION; c.fail_at = c.calls[FUNCTION] + (method || !supplied ? 3 : 2); c.failure = LMMC_NUMERIC_DOMAIN;
+        c.model = IDENTITY; c.fail_kind = FUNCTION; c.failure = LMMC_NUMERIC_DOMAIN;
+        c.calls[FUNCTION] = 0;
+        c.fail_at = method == LMMC_NUMERIC_OPTIMIZE_BROYDEN || !supplied ? 3 : 2;
         result = lmmc_numeric_optimize_q(&r, &f.context);
-        CHECK(result.code == LMMC_NUMERIC_DOMAIN && result.stop == LMMC_NUMERIC_OPTIMIZE_EXECUTION_FAILURE && result.iterations == 1);
-        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "0", "0"));
-        CHECK(lmmc_numeric_optimize_residual(result.solution) == NULL);
+        CHECK(result.code == LMMC_NUMERIC_DOMAIN && result.stop == LMMC_NUMERIC_OPTIMIZE_EXECUTION_FAILURE);
+        CHECK(result.iterations == 0 && result.function_evaluations == c.fail_at && c.calls[FUNCTION] == c.fail_at);
+        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "1", "0"));
+        CHECK(near(lmmc_numeric_optimize_residual(result.solution), "1", "0"));
+        lmmc_numeric_optimize_solution_delete(result.solution);
+        c.model = SQUARE; r.options.maximum_iterations = 2;
+        c.calls[FUNCTION] = 0;
+        c.fail_at = method == LMMC_NUMERIC_OPTIMIZE_BROYDEN ? 4 : supplied ? 3 : 5;
+        result = lmmc_numeric_optimize_q(&r, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_DOMAIN && result.stop == LMMC_NUMERIC_OPTIMIZE_EXECUTION_FAILURE);
+        CHECK(result.iterations == 1 && result.function_evaluations == c.fail_at && c.calls[FUNCTION] == c.fail_at);
+        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "1.5", "1e-48"));
+        CHECK(near(lmmc_numeric_optimize_residual(result.solution), "0.25", "1e-48"));
         lmmc_numeric_optimize_solution_delete(result.solution); clear(&f);
     }
     return 1;
@@ -341,6 +366,7 @@ static int least_squares_states(void) {
         CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "0.5", "0"));
         CHECK(near(lmmc_numeric_optimize_residual(result.solution), "0.5", "0"));
         CHECK(near(lmmc_numeric_optimize_gradient_norm(result.solution), "0.5", "0"));
+        CHECK(near(lmmc_numeric_optimize_objective(result.solution), "0.125", "0"));
         lmmc_numeric_optimize_solution_delete(result.solution);
         r.options.absolute_tolerance = number(&f, "0.5");
         result = lmmc_numeric_optimize_q(&r, &f.context);
@@ -373,6 +399,47 @@ static int least_squares_states(void) {
             CHECK(lmmc_numeric_optimize_gradient_norm(result.solution) == NULL);
             lmmc_numeric_optimize_solution_delete(result.solution);
         }
+        clear(&f);
+    }
+    return 1;
+}
+
+static int rectangular_bounds(void) {
+    int supplied;
+    for (supplied = 0; supplied < 2; ++supplied) {
+        fixture f = {0}; callbacks c;
+        const lmmc_decimal_t *x[1], *lo[1], *hi[1];
+        lmmc_numeric_optimize_request_t r;
+        lmmc_numeric_optimize_result_t result;
+        CHECK(lmmc_numeric_context_init(&f.context, 60)); setup_callbacks(&f, &c, FIT);
+        x[0] = lo[0] = c.zero;
+        hi[0] = c.one;
+        r = request(&f, &c, x, 1, LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT);
+        r.residual_count = 2;
+        r.lower_bounds = lo;
+        r.upper_bounds = hi;
+        r.options.initial_damping = number(&f, "0.001");
+        if (!supplied) r.jacobian = NULL;
+        result = lmmc_numeric_optimize_q(&r, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.residual_count == 2 && result.step_rank == 1);
+        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "1", "0"));
+        CHECK(near(lmmc_numeric_optimize_residual(result.solution), "2", "0"));
+        CHECK(near(lmmc_numeric_optimize_objective(result.solution), "2", "0"));
+        CHECK(near(lmmc_numeric_optimize_gradient_norm(result.solution), "0", "0"));
+        lmmc_numeric_optimize_solution_delete(result.solution);
+        c.scale = hi[0] = c.three;
+        x[0] = c.three;
+        result = lmmc_numeric_optimize_q(&r, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK);
+        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "2", "1e-28"));
+        CHECK(near(lmmc_numeric_optimize_objective(result.solution), "1", "1e-28"));
+        lmmc_numeric_optimize_solution_delete(result.solution);
+        lo[0] = hi[0];
+        result = lmmc_numeric_optimize_q(&r, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && result.iterations == 0 && result.function_evaluations == 1);
+        CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "3", "0"));
+        CHECK(near(lmmc_numeric_optimize_objective(result.solution), "2", "0"));
+        lmmc_numeric_optimize_solution_delete(result.solution);
         clear(&f);
     }
     return 1;
@@ -468,14 +535,9 @@ static int callback_failures(void) {
         c.fail_at = 2; c.failure = LMMC_NUMERIC_INTERRUPTED;
         result = lmmc_numeric_optimize_q(&r, &f.context);
         CHECK(result.code == LMMC_NUMERIC_INTERRUPTED && c.calls[c.fail_kind] == 2);
-        if (method == LMMC_NUMERIC_OPTIMIZE_NEWTON) {
-            CHECK(result.iterations == 1 && near(lmmc_numeric_optimize_value(result.solution, 0), "0", "0"));
-            CHECK(lmmc_numeric_optimize_residual(result.solution) == NULL);
-        } else {
-            CHECK(result.iterations == 0 && near(lmmc_numeric_optimize_value(result.solution, 0), "1", "0"));
-            CHECK(near(lmmc_numeric_optimize_residual(result.solution), "1", "0"));
-            if (method == 2 || method == 4) CHECK(near(lmmc_numeric_optimize_objective(result.solution), "0.5", "0"));
-        }
+        CHECK(result.iterations == 0 && near(lmmc_numeric_optimize_value(result.solution, 0), "1", "0"));
+        CHECK(near(lmmc_numeric_optimize_residual(result.solution), "1", "0"));
+        if (method == 2 || method == 4) CHECK(near(lmmc_numeric_optimize_objective(result.solution), "0.5", "0"));
         lmmc_numeric_optimize_solution_delete(result.solution); clear(&f);
     }
     return 1;
@@ -520,6 +582,8 @@ static int validation(void) {
         }
         if (method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT) {
             bad = r; bad.options.initial_damping = c.zero; CHECK(invalid_request(&bad, &f.context, LMMC_NUMERIC_INVALID_ARGUMENT));
+            bad = r; bad.residual_count = SIZE_MAX; CHECK(invalid_request(&bad, &f.context, LMMC_NUMERIC_RESOURCE_LIMIT));
+            bad = r; bad.lower_bounds = &c.two; CHECK(invalid_request(&bad, &f.context, LMMC_NUMERIC_INVALID_ARGUMENT));
         }
     }
     r.method = (lmmc_numeric_optimize_method_t)5; CHECK(invalid_request(&r, &f.context, LMMC_NUMERIC_INVALID_ARGUMENT));
@@ -627,9 +691,9 @@ static int scalar_diagnostics(const lmmc_numeric_optimize_result_t *result, int 
     if (residual) CHECK(compare(residual, expected) == 0);
     if (gradient_norm) CHECK(compare(gradient_norm, expected) == 0);
     if (objective_value) {
-        CHECK(minimizer);
+        CHECK(minimizer || method == LMMC_NUMERIC_OPTIMIZE_LEVENBERG_MARQUARDT);
         CHECK(lmmc_decimal_multiply_q(expected, x, x, &f.context.decimal, &status));
-        CHECK(lmmc_decimal_multiply_q(expected, expected, half, &f.context.decimal, &status));
+        if (minimizer) CHECK(lmmc_decimal_multiply_q(expected, expected, half, &f.context.decimal, &status));
         CHECK(lmmc_decimal_divide_q(expected, expected, two, &f.context.decimal, &status));
         CHECK(compare(objective_value, expected) == 0);
     }
@@ -724,6 +788,7 @@ static int nonlinear_and_stops(void) {
     result = lmmc_numeric_optimize_q(&r, &f.context);
     CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_OPTIMIZE_LINE_SEARCH_FAILED);
     CHECK(result.iterations == 0 && result.function_evaluations == 4);
+    CHECK(result.rejected_trials == 3 && near(lmmc_numeric_optimize_objective(result.solution), "0.5", "0"));
     CHECK(near(lmmc_numeric_optimize_value(result.solution, 0), "1", "0"));
     CHECK(near(lmmc_numeric_optimize_residual(result.solution), "1", "0"));
     CHECK(near(lmmc_numeric_optimize_gradient_norm(result.solution), "1", "0"));
@@ -746,6 +811,6 @@ static int nonlinear_and_stops(void) {
 
 int main(void) {
     return root_methods() && root_final_states() && gradient_final_states() && least_squares_states() &&
-        minimization_values() && callback_failures() && validation() && scales_and_payloads() &&
+        rectangular_bounds() && minimization_values() && callback_failures() && validation() && scales_and_payloads() &&
         nonlinear_and_stops() && resource_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
 }
