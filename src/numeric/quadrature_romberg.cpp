@@ -18,6 +18,7 @@ void romberg(Problem &p) {
     p.publish(previous[0]);
     a.integer(four, 4);
     std::size_t panels = 1;
+    Decimal disagreement;
     for (std::size_t level = 1; level < p.request.maximum_levels; ++level) {
         if (level >= levels || panels > std::numeric_limits<std::size_t>::max() / 2)
             throw Stopped{LMMC_NUMERIC_QUADRATURE_EVALUATION_LIMIT};
@@ -48,6 +49,20 @@ void romberg(Problem &p) {
         a.abs(delta, delta);
         p.publish(current[level], delta);
         ++p.result.refinements;
+        if (level == 1 && p.converged(current[level], delta)) {
+            p.cross_check(p.lower, p.upper, current[level], delta);
+            if (!p.converged(current[level], delta)) {
+                disagreement = a.make();
+                a.copy(disagreement.get(), delta);
+            }
+            p.publish(current[level], delta);
+        } else if (disagreement) {
+            // Unchanged nested grids cannot resolve an off-grid discrepancy.
+            if (a.zero(delta)) {
+                a.copy(delta, disagreement.get());
+                p.publish(current[level], delta);
+            } else disagreement.reset();
+        }
         if (p.converged(current[level], delta)) return;
         current.swap(previous);
         panels *= 2;

@@ -14,9 +14,10 @@ struct Estimate {
 
 class Problem {
 public:
-    Problem(Arithmetic &arithmetic, const lmmc_numeric_quadrature_request_t &request,
+    Problem(Arithmetic &work, Arithmetic &output_arithmetic, const lmmc_numeric_quadrature_request_t &request,
             lmmc_numeric_quadrature_result_t &result, Estimate &estimate, int direction);
     Arithmetic &a;
+    Arithmetic &output;
     const lmmc_numeric_quadrature_request_t &request;
     lmmc_numeric_quadrature_result_t &result;
     ScalarFunction function;
@@ -30,22 +31,21 @@ public:
     void room(std::size_t count) const;
     void publish(const D *value, const D *error = nullptr);
     bool converged(const D *value, const D *error);
+    bool converged() { return converged(estimate_.value.get(), estimate_.error.get()); }
+    void cross_check(const D *left, const D *right, const D *value, D *error);
     // Destinations are scratch values and must not alias either bound.
-    void midpoint(D *out, const D *left, const D *right, Arithmetic &work);
-    void half_width(D *out, const D *left, const D *right, Arithmetic &work);
-    void midpoint(D *out, const D *left, const D *right) { midpoint(out, left, right, a); }
-    void half_width(D *out, const D *left, const D *right) { half_width(out, left, right, a); }
+    void midpoint(D *out, const D *left, const D *right);
+    void half_width(D *out, const D *left, const D *right);
 private:
     Estimate &estimate_;
     int direction_;
     Decimal next_value_, next_error_, tolerance_;
 };
 
-lmmc_numeric_context_t guarded_context(Arithmetic &a, std::int64_t multiplier,
-                                       std::int64_t extra);
 void fixed(Problem &problem);
 void gaussian(Problem &problem);
 void adaptive(Problem &problem);
+void gauss_kronrod(Problem &problem);
 void romberg(Problem &problem);
 void tanh_sinh(Problem &problem);
 

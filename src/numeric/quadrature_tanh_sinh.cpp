@@ -11,10 +11,8 @@ void exponential(Arithmetic &a, D *out, const D *value) {
 }
 
 void tanh_sinh(Problem &p) {
-    // A square-root endpoint singularity needs twice the coordinate precision.
-    // Coordinates keep their guard digits, but ScalarFunction uses the public context.
-    auto context = guarded_context(p.a, 2, 16);
-    Arithmetic a(&context, p.result.status);
+    auto &a = p.a;
+    const auto &context = a.context();
     Values v(a, 22);
     auto *h = v[0], *t = v[1], *et = v[2], *inverse = v[3], *sinh = v[4], *cosh = v[5];
     auto *q = v[6], *denominator = v[7], *distance = v[8], *weight = v[9];
@@ -25,12 +23,12 @@ void tanh_sinh(Problem &p) {
     Decimal pi(pi_result.value);
     if (pi_result.code != LMMC_NUMERIC_OK) throw Failure{pi_result.code, pi_result.status};
     a.check(1, pi_result.status, pi.get());
-    p.midpoint(center, p.lower, p.upper, a);
+    p.midpoint(center, p.lower, p.upper);
     if (a.compare(center, p.lower) <= 0 || a.compare(center, p.upper) >= 0)
         throw Stopped{LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT};
-    p.half_width(half, p.lower, p.upper, a);
+    p.half_width(half, p.lower, p.upper);
     a.integer(epsilon, 10);
-    a.integer(t, -p.a.context().decimal.precision - 4);
+    a.integer(t, -p.output.context().decimal.precision - 4);
     a.power(epsilon, epsilon, t);
     a.integer(h, 1);
     for (std::size_t level = 0; level < p.request.maximum_levels; ++level) {
@@ -96,7 +94,8 @@ void tanh_sinh(Problem &p) {
             if (a.compare(magnitude, threshold) <= 0 && a.compare(magnitude, last) <= 0) ++small;
             else small = 0;
             a.copy(last, magnitude);
-            if (small >= 2) break;
+            // Small central samples need not imply a small endpoint layer.
+            if (small >= 2 && a.compare(q, epsilon) <= 0) break;
             if (k == std::numeric_limits<std::size_t>::max())
                 throw Stopped{LMMC_NUMERIC_QUADRATURE_EVALUATION_LIMIT};
         }

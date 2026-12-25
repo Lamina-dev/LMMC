@@ -100,10 +100,8 @@ void root(polynomials &polynomial, std::size_t degree, std::size_t index,
 }
 
 void gaussian(Problem &p) {
-    // Guarded node payloads are borrowed by callbacks; their context remains public-p.
-    // The recurrence loses digits near a root, so root/weight generation uses p+16.
-    auto context = guarded_context(p.a, 1, 16);
-    Arithmetic a(&context, p.result.status);
+    auto &a = p.a;
+    const auto &context = a.context();
     const auto n = p.request.order;
     const auto method = p.request.method;
     polynomials polynomial(a, n, method);
@@ -139,8 +137,8 @@ void gaussian(Problem &p) {
     } else a.integer(norm, method == LMMC_NUMERIC_QUADRATURE_LEGENDRE ? 2 : 1);
     for (std::size_t k = 1; k < n; ++k) a.multiply(norm, norm, polynomial.beta[k]);
     if (method == LMMC_NUMERIC_QUADRATURE_LEGENDRE) {
-        p.midpoint(center, p.lower, p.upper, a);
-        p.half_width(half_width, p.lower, p.upper, a);
+        p.midpoint(center, p.lower, p.upper);
+        p.half_width(half_width, p.lower, p.upper);
     }
     a.integer(sum, 0);
     for (std::size_t i = 0; i < n; ++i) {
@@ -149,9 +147,12 @@ void gaussian(Problem &p) {
         a.divide(weight, norm, weight);
         if (a.compare(weight, p.zero()) <= 0)
             throw Stopped{LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT};
-        if (method == LMMC_NUMERIC_QUADRATURE_LEGENDRE)
+        if (method == LMMC_NUMERIC_QUADRATURE_LEGENDRE) {
             a.fma(x, half_width, old[i], center);
-        else a.copy(x, old[i]);
+            if (a.compare(x, i ? left : p.lower) <= 0 || a.compare(x, p.upper) >= 0)
+                throw Stopped{LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT};
+            a.copy(left, x);
+        } else a.copy(x, old[i]);
         p.sample(sample, x);
         a.fma(sum, weight, sample, sum);
     }

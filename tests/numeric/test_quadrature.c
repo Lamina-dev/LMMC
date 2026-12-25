@@ -145,6 +145,28 @@ static lmmc_numeric_code_t function(const lmmc_decimal_t *x, lmmc_decimal_t *out
     } else if (f->kind == 6) {
         ok = ok && lmmc_decimal_copy_negate_q(f->scratch, x, flags) &&
             lmmc_decimal_exp_q(out, f->scratch, &context->decimal, flags);
+    } else if (f->kind == 7) {
+        ok = ok && lmmc_decimal_subtract_q(out, x, f->coefficient, &context->decimal, flags);
+    } else if (f->kind == 8) {
+        ok = ok && lmmc_decimal_copy_q(out, x, flags);
+        for (i = 1; i <= 4; ++i)
+            ok = ok && lmmc_decimal_set_u64_q(f->scratch, i, &context->decimal, flags) &&
+                lmmc_decimal_subtract_q(f->scratch, x, f->scratch, &context->decimal, flags) &&
+                lmmc_decimal_multiply_q(out, out, f->scratch, &context->decimal, flags);
+        ok = ok && lmmc_decimal_fma_q(out, out, out, f->coefficient, &context->decimal, flags);
+    } else if (f->kind == 9) {
+        /* Compact endpoint layer: 17s max(1-sx,0)^16 has integral one. */
+        ok = ok && lmmc_decimal_multiply_q(out, x, f->coefficient, &context->decimal, flags);
+        if (ok && compare(out, f->one) >= 0)
+            ok = lmmc_decimal_set_i64_q(out, 0, &context->decimal, flags);
+        else {
+            ok = ok && lmmc_decimal_subtract_q(out, f->one, out, &context->decimal, flags);
+            for (i = 0; i < 4; ++i)
+                ok = ok && lmmc_decimal_multiply_q(out, out, out, &context->decimal, flags);
+            ok = ok && lmmc_decimal_set_i64_q(f->scratch, 17, &context->decimal, flags) &&
+                lmmc_decimal_multiply_q(out, out, f->scratch, &context->decimal, flags) &&
+                lmmc_decimal_multiply_q(out, out, f->coefficient, &context->decimal, flags);
+        }
     }
     if (!ok) return LMMC_NUMERIC_ALLOCATION_FAILURE;
     if (f->calls == f->cancel_at) f->cancelled = 1;
@@ -209,6 +231,21 @@ static int fixed_polynomials(void) {
             CHECK(result.code == LMMC_NUMERIC_OK && !result.absolute_error && result.evaluations == 9);
             CHECK(near(result.value, references[degree], precision == 15 ? "1e-13" : "1e-97"));
             CHECK(!f.wrong_precision);
+            release(result);
+            clear(&f);
+        }
+        for (method = 0; method < 2; ++method) {
+            fixture f;
+            lmmc_numeric_quadrature_result_t result;
+            init(&f, (lmmc_numeric_quadrature_method_t)method, precision);
+            f.kind = 7;
+            f.record = 1;
+            f.request.lower = f.coefficient = own(&f, "1e40");
+            f.request.upper = own(&f, "10000000000000000000000000000000000000001");
+            result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+            CHECK(result.code == LMMC_NUMERIC_OK && equal(result.value, "0.5"));
+            CHECK(f.sample_count == 9 && !f.duplicate && !f.wrong_precision);
+            CHECK(equal(f.samples[5], "10000000000000000000000000000000000000000.5"));
             release(result);
             clear(&f);
         }
@@ -334,6 +371,8 @@ static int orientation(int selected_method) {
         reset(&f);
         zero = lmmc_numeric_quadrature_q(&f.request, &f.context);
         CHECK(zero.code == LMMC_NUMERIC_OK && equal(zero.value, "0") && zero.evaluations == 0);
+        if (method >= LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON)
+            CHECK(zero.absolute_error && equal(zero.absolute_error, "0"));
         release(forward); release(backward); release(zero);
         clear(&f);
     }
@@ -368,6 +407,39 @@ static int nonpolynomial(int selected_method, int selected_precision) {
     return 1;
 }
 
+static int aliased_samples(void) {
+    int method, offset;
+    for (method = LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON; method <= LMMC_NUMERIC_QUADRATURE_ROMBERG; ++method)
+        for (offset = 0; offset < 2; ++offset) {
+            fixture f;
+            lmmc_numeric_quadrature_result_t result;
+            init(&f, (lmmc_numeric_quadrature_method_t)method, 30);
+            f.kind = 8;
+            f.coefficient = own(&f, offset ? "1" : "0");
+            f.request.upper = own(&f, "4");
+            f.request.absolute_tolerance = own(&f, "1e-12");
+            f.request.maximum_levels = 8;
+            f.request.maximum_depth = 10;
+            f.request.maximum_evaluations = method == LMMC_NUMERIC_QUADRATURE_ROMBERG ? 3 : 5;
+            result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+            CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_QUADRATURE_EVALUATION_LIMIT);
+            CHECK(result.value && result.evaluations == f.request.maximum_evaluations);
+            release(result);
+            reset(&f);
+            f.request.maximum_evaluations = 100000;
+            result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+            if (method == LMMC_NUMERIC_QUADRATURE_ROMBERG)
+                CHECK(result.code == LMMC_NUMERIC_OK && result.stop == LMMC_NUMERIC_QUADRATURE_COMPLETE);
+            else
+                CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_QUADRATURE_DEPTH_LIMIT);
+            CHECK(near(result.value, offset ? "18.7763347763347763347763347763" : "14.7763347763347763347763347763", "1e-11"));
+            CHECK(result.absolute_error && result.evaluations > 5 && !f.wrong_precision);
+            release(result);
+            clear(&f);
+        }
+    return 1;
+}
+
 static int adaptive_stops(void) {
     fixture f;
     lmmc_numeric_quadrature_result_t base, result;
@@ -399,7 +471,21 @@ static int adaptive_stops(void) {
     CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.value && !result.absolute_error && result.evaluations == 3);
     release(result);
     release(base);
+    f.degree = 0;
+    f.request.maximum_evaluations = 7;
+    reset(&f);
+    result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_QUADRATURE_EVALUATION_LIMIT);
+    CHECK(result.evaluations == 7 && equal(result.value, "1") && result.absolute_error);
+    release(result);
     f.request.maximum_evaluations = 100000;
+    f.cancel_at = 8;
+    reset(&f);
+    result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_INTERRUPTED && result.evaluations == 8 && equal(result.value, "1"));
+    release(result);
+    f.cancel_at = 0;
+    f.degree = 6;
     f.request.absolute_tolerance = own(&f, "1e-12");
     f.request.relative_tolerance = own(&f, "1e-6");
     f.request.lower = own(&f, "-1");
@@ -411,7 +497,34 @@ static int adaptive_stops(void) {
     CHECK(near(result.absolute_error, "0", "3e-7"));
     release(result);
     clear(&f);
-    return 1;
+    init(&f, LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON, 6);
+    f.degree = 2;
+    result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT);
+    CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) > 0);
+    CHECK(equal(result.value, "0.333333"));
+    release(result);
+    clear(&f);
+    init(&f, LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON, 100);
+    f.degree = 2;
+    f.request.absolute_tolerance = own(&f, "1e-90");
+    f.request.maximum_depth = 0;
+    result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && !f.wrong_precision && result.refinements == 0);
+    CHECK(near(result.value, "0.333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333", "1e-97"));
+    CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) <= 0);
+    release(result);
+    reset(&f);
+    f.request.maximum_depth = 20;
+    f.request.lower = f.one;
+    f.request.upper = own(&f, "0");
+    f.kind = 5;
+    f.coefficient = own(&f, "0");
+    result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+    CHECK(result.code == LMMC_NUMERIC_OK && equal(result.value, "0") && equal(result.absolute_error, "0"));
+    release(result);
+    clear(&f);
+    return aliased_samples();
 }
 
 static int level_and_evaluation_stops(void) {
@@ -465,6 +578,14 @@ static int singular_endpoints(int selected_precision) {
         CHECK(result.code == LMMC_NUMERIC_OK && !f.endpoint && !f.wrong_precision);
         CHECK(near(result.value, "3.1415926535897932384626433832795028841971693993751058209749445923078164062862089986280348253421170679821480865",
                    precision == 15 ? "1e-9" : "1e-74"));
+        CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) <= 0);
+        release(result);
+        clear(&f);
+        init(&f, LMMC_NUMERIC_QUADRATURE_TANH_SINH, precision);
+        f.kind = 9;
+        f.coefficient = own(&f, "1e12");
+        result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && !f.endpoint && near(result.value, "1", "1e-10"));
         CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) <= 0);
         release(result);
         clear(&f);
@@ -628,8 +749,8 @@ static int invalid_and_range(void) {
     CHECK(result.code == LMMC_NUMERIC_RANGE && (result.status & LMMC_DECIMAL_OVERFLOW) && !result.value);
     clear(&f);
     init(&f, LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON, 3);
-    f.request.lower = own(&f, "1.2345");
-    f.request.upper = own(&f, "1.2346");
+    f.context.decimal.emin = -2;
+    f.request.upper = own(&f, "1e-100");
     result = lmmc_numeric_quadrature_q(&f.request, &f.context);
     CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && result.stop == LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT && !result.evaluations);
     clear(&f);
@@ -735,17 +856,8 @@ static int close_payload_bounds(int selected_method) {
             f.request.lower = reversed ? upper : lower;
             f.request.upper = reversed ? lower : upper;
             result = lmmc_numeric_quadrature_q(&f.request, &f.context);
-            if (method == LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON) {
-                CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE &&
-                      result.stop == LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT);
-                CHECK(!result.value && !result.evaluations);
-            } else {
-                if (method == LMMC_NUMERIC_QUADRATURE_ROMBERG)
-                    CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE &&
-                          result.stop == LMMC_NUMERIC_QUADRATURE_ROUNDOFF_LIMIT && result.evaluations == 2);
-                else CHECK(result.code == LMMC_NUMERIC_OK);
-                CHECK(equal(result.value, reversed ? "-0.0001" : "0.0001"));
-            }
+            CHECK(result.code == LMMC_NUMERIC_OK && result.evaluations > 0);
+            CHECK(equal(result.value, reversed ? "-0.0001" : "0.0001"));
             CHECK(!f.wrong_precision);
             release(result);
             clear(&f);
