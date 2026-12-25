@@ -136,34 +136,26 @@ int Arithmetic::compare(const D *a, const D *b) {
 }
 
 Decimal positive_gcd(const D *a, const D *b, Execution &execution) {
-    auto x = execution.make(), y = execution.make(), remainder = execution.make();
-    const auto copy = [&](D *out, const D *value) {
-        execution.step(lmmc_decimal_digits(value));
-        std::uint32_t flags = 0;
-        const auto ok = lmmc_decimal_copy_q(out, value, &flags);
-        decimal_checked(ok, flags);
+    const auto integer_digits = [](const D *v) {
+        return lmmc_decimal_is_zero(v) ? std::int64_t{1} :
+            lmmc_decimal_exponent(v) + static_cast<std::int64_t>(lmmc_decimal_digits(v));
     };
-    copy(x.get(), a);
-    copy(y.get(), b);
-    while (!lmmc_decimal_is_zero(y.get())) {
-        const auto dx = lmmc_decimal_digits(x.get()), dy = lmmc_decimal_digits(y.get());
-        const auto width = std::max(lmmc_decimal_exponent(x.get()) + static_cast<std::int64_t>(dx),
-                                    lmmc_decimal_exponent(y.get()) + static_cast<std::int64_t>(dy));
-        if (width > LMMC_DECIMAL_MAX_PRECISION) throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
-        execution.digits(static_cast<std::size_t>(width));
-        if (dy > std::numeric_limits<std::size_t>::max() / dx)
-            throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
-        execution.step(dx * dy);
-        lmmc_decimal_context_t policy;
-        lmmc_decimal_context_init(&policy, width);
-        std::uint32_t flags = 0;
-        const auto ok = lmmc_decimal_remainder_q(remainder.get(), x.get(), y.get(), &policy, &flags);
-        decimal_checked(ok, flags);
-        execution.coefficient(remainder.get());
-        x.swap(y);
-        y.swap(remainder);
-    }
-    return x;
+    const auto width = std::max({std::int64_t{1}, integer_digits(a), integer_digits(b)});
+    if (width > LMMC_DECIMAL_MAX_PRECISION ||
+        static_cast<std::uint64_t>(width) > std::numeric_limits<std::size_t>::max())
+        throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
+    execution.digits(static_cast<std::size_t>(width));
+    lmmc_decimal_context_t policy;
+    lmmc_decimal_context_init(&policy, width);
+    auto result = execution.make();
+    const auto &context = execution.context();
+    std::uint32_t flags = 0;
+    const auto ok = lmmc_decimal_gcd_q(result.get(), a, b, &policy,
+                                       context.charge, context.work_user, &flags);
+    if (!ok && !flags) throw Failure{LMMC_NUMERIC_INTERRUPTED};
+    decimal_checked(ok, flags);
+    execution.coefficient(result.get());
+    return result;
 }
 
 void scaled_norm(Arithmetic &a, D *out, const Values &values, std::size_t first,

@@ -17,7 +17,6 @@ import tempfile
 PACKAGES = {
     "decimal": ("LMMCDecimal", "LMMCDecimal::decimal"),
     "numeric": ("LMMCNumeric", "LMMCNumeric::numeric"),
-    "kernel": ("LMCASKernel", "LMCASKernel::kernel"),
 }
 FIRST_PARTY = re.compile(r"^(?:lib)?(?:lamina|lmcas|lmmc|lmmp)", re.IGNORECASE)
 RETIRED = re.compile(r"^(?:lib)?(?:lmcas|lmmc)(?:[.\-]|$)|mpdec", re.IGNORECASE)
@@ -151,7 +150,7 @@ def runtime_closure(prefix, cache, forbidden, *, runtime=False, arch=None):
     return result
 
 
-def check_symbols(library, manifest, cache, *, kernel=False, shared=True):
+def check_symbols(library, manifest, cache, *, shared=True):
     system = platform.system()
     if shared and system == "Windows":
         dump = run([cache["CMAKE_OBJDUMP"], "-p", library], capture=True)
@@ -174,92 +173,43 @@ def check_symbols(library, manifest, cache, *, kernel=False, shared=True):
                  and len(fields[1]) == 1 and fields[1].isalpha()}
         if system == "Darwin":
             names = {name.removeprefix("_") for name in names}
-    entries = manifest.read_text(encoding="utf-8").splitlines()
-    expected = set(entries)
-    overloads = {}
-    metadata, missing_metadata = set(), set()
-    linker_exports = sorted(names)
-    if kernel:
-        expected_counts = {name: int(count) for name, count in (line.split() for line in entries)}
-        if len(expected_counts) != len(entries) or any(count < 1 for count in expected_counts.values()):
-            raise ValueError("Manifest must contain unique identities and positive counts: " + str(manifest))
-        expected = expected_counts.keys()
-        tool = shutil.which("c++filt", path=str(Path(cache["CMAKE_CXX_COMPILER"]).parent)) or shutil.which("c++filt")
-        if not tool:
-            raise ValueError("Missing C++ demangler")
-        # Darwin's linker prefix was removed above; preserve the Itanium underscore.
-        output = subprocess.run([tool, "-n"], input="\n".join(linker_exports) + "\n", text=True,
-                                check=True, stdout=subprocess.PIPE).stdout.splitlines()
-        if len(output) != len(linker_exports):
-            raise ValueError("Demangler output count differs from linker exports")
-        linker_exports = dict(zip(linker_exports, output))
-        allowed_metadata = ({"typeinfo for lmcas::Failure", "typeinfo name for lmcas::Failure"}
-                            if shared and system != "Windows" else set())
-        # Apple ARM64 uses hidden, non-unique RTTI with name-based comparison.
-        expected_metadata = allowed_metadata if system != "Darwin" else set()
-        metadata = allowed_metadata.intersection(output)
-        missing_metadata = expected_metadata - metadata
-        signatures = {}
-        for name in output:
-            if name in metadata:
-                continue
-            identity = re.sub(r"\[abi:[^]]+\]", "", name.split("(", 1)[0])
-            signatures.setdefault(identity, set()).add(name)
-        names = signatures.keys()
-        # Static archives also contain private/inline overloads. Only shared
-        # exports are an exact allowlist; static checks retain required minima.
-        overloads = {
-            name: dict(expected=expected_counts[name], actual=len(signatures[name]))
-            for name in sorted(expected & names)
-            if (len(signatures[name]) != expected_counts[name] if shared
-                else len(signatures[name]) < expected_counts[name])}
+    expected = set(manifest.read_text(encoding="utf-8").splitlines())
     missing, unexpected = expected - names, names - expected if shared else set()
-    if not expected or missing or unexpected or overloads or missing_metadata:
+    if not expected or missing or unexpected:
         raise ValueError("SDK exports differ: " + json.dumps(dict(
             library=str(library), missing=sorted(missing), unexpected=sorted(unexpected),
-            overloads=overloads, metadata_missing=sorted(missing_metadata), exports=linker_exports)))
-    return dict(required=len(expected), actual=len(names), shared=shared, exports=linker_exports,
-                metadata=sorted(metadata))
+            exports=sorted(names))))
+    return dict(required=len(expected), actual=len(names), shared=shared, exports=sorted(names))
 
 
-def configure_consumer(args, sources, cache, prefix, work):
+def configure_consumer(args, lmmc, cache, prefix, work):
     source, build = work / "consumer-source", work / "consumer-build"
     source.mkdir()
     shutil.copy2(Path(__file__).with_name("PackageConsumerChecks.cmake"), source)
-    projects = ["decimal"] + (["numeric"] if args.project in {"numeric", "kernel"} else [])
-    if args.project == "kernel":
-        projects.append("kernel")
+    projects = ("decimal", "numeric") if args.project == "numeric" else ("decimal",)
     lines = ["cmake_minimum_required(VERSION 3.26)", "project(SDKConsumer LANGUAGES C CXX)",
              "set(CMAKE_C_STANDARD 11)", "set(CMAKE_C_STANDARD_REQUIRED ON)", "set(CMAKE_C_EXTENSIONS OFF)",
              "set(CMAKE_CXX_STANDARD 17)", "set(CMAKE_CXX_STANDARD_REQUIRED ON)", "set(CMAKE_CXX_EXTENSIONS OFF)",
              'include("${CMAKE_CURRENT_SOURCE_DIR}/PackageConsumerChecks.cmake")']
     targets = ["LMMCDecimal::liblmmp"]
     executables = []
+    include = lmmc / "include"
+    expected_headers = set()
     for project in projects:
         package, target = PACKAGES[project]
         lines.append(f"find_package({package} CONFIG REQUIRED)")
-        fixture = source / project
-        tests = sources[project] / ("tests" if project == "kernel" else f"tests/{project}")
-        shutil.copytree(tests / "package_consumer", fixture)
+        shutil.copytree(lmmc / "tests" / project / "package_consumer", source / project)
         lines.append(f"add_subdirectory({project})")
         targets.append(target)
         executables.append(project + "_consumer")
-    expected_headers = set()
-    for project in projects:
-        include = sources[project] / "include"
-        pattern = "lmcas/*.hpp" if project == "kernel" else f"lmmc/{project}*.h"
-        headers = include.rglob("*") if project == "kernel" else include.glob(pattern)
+        pattern = f"lmmc/{project}*.h"
         expected_headers.update(path.relative_to(include).as_posix()
-                                for path in headers if path.is_file())
-        target = PACKAGES[project][1]
-        languages = "CXX" if project == "kernel" else "C CXX"
-        lines.append(f'package_check_headers({target} "{prefix.as_posix()}/include" "{pattern}" {languages})')
-        option = {"kernel": "LMCAS_KERNEL_BUILD_SHARED", "numeric": "LMMC_NUMERIC_BUILD_SHARED",
-                  "decimal": "LMMC_DECIMAL_BUILD_SHARED"}[project]
+                                for path in include.glob(pattern) if path.is_file())
+        lines.append(f'package_check_headers({target} "{prefix.as_posix()}/include" "{pattern}" C CXX)')
+        option = f"LMMC_{project.upper()}_BUILD_SHARED"
         if cache.get(option, "ON").upper() in {"OFF", "FALSE", "0", "NO"}:
             # Linking the real fixture into a DSO verifies static SDK PIC closure.
-            extension = "cpp" if project == "kernel" else "c"
-            lines += [f"add_library(pic_{project} SHARED {project}/main.{extension})",
+            lines += [f"add_library(pic_{project} SHARED {project}/main.c)",
                       f"target_link_libraries(pic_{project} PRIVATE {target})"]
     installed_headers = {path.relative_to(prefix / "include").as_posix()
                          for path in (prefix / "include").rglob("*") if path.is_file()}
@@ -289,14 +239,11 @@ def configure_consumer(args, sources, cache, prefix, work):
 
 def verify(args):
     lmmc = Path(__file__).resolve().parent.parent
-    sources = dict(decimal=lmmc, numeric=lmmc, kernel=lmmc.parent)
     cache = cache_values(args.build_dir)
     producer = Path(cache["CMAKE_HOME_DIRECTORY"]).resolve()
-    allowed_producers = {sources[args.project]}
-    if args.project in {"decimal", "numeric"}:
-        allowed_producers = {lmmc / "src" / args.project}
-        if args.project == "numeric":
-            allowed_producers.add(lmmc)
+    allowed_producers = {lmmc / "src" / args.project}
+    if args.project == "numeric":
+        allowed_producers.add(lmmc)
     if producer not in allowed_producers:
         raise ValueError("--project must match the producer source directory")
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -322,16 +269,15 @@ def verify(args):
                     raise ValueError("Test dependency was installed: " + str(path))
                 if path.name in {"LMCASConfig.cmake", "LMMCConfig.cmake", "symbolic.hpp", "lmmc.h"}:
                     raise ValueError("Retired SDK was installed: " + str(path))
-            records, consumer = configure_consumer(args, sources, cache, prefix, work)
+            records, consumer = configure_consumer(args, lmmc, cache, prefix, work)
             report["targets"] = records
             report["abi"] = {}
             for project, (_, target) in PACKAGES.items():
                 if target in records:
                     record = records[target]
                     report["abi"][target] = check_symbols(Path(record["file"]),
-                        sources[project] / "cmake" /
-                        ("" if project == "kernel" else project) / "public_symbols.txt", cache,
-                        kernel=project == "kernel", shared=record["type"] == "SHARED_LIBRARY")
+                        lmmc / "cmake" / project / "public_symbols.txt", cache,
+                        shared=record["type"] == "SHARED_LIBRARY")
             report["dependencies"] = runtime_closure(prefix, cache, forbidden, arch=args.arch)
             commands = (consumer / "compile_commands.json").read_text(encoding="utf-8")
             if any(str(root) in commands or root.as_posix() in commands for root in forbidden):

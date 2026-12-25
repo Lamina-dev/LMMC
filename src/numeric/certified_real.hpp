@@ -15,6 +15,7 @@
 
 namespace lmmc::numeric::certified {
 struct Interval { Decimal lo; Decimal hi; };
+struct complex_enclosure { Interval real; Interval imaginary; };
 using Binary = int (*)(lmmc_decimal_t *, const lmmc_decimal_t *,
     const lmmc_decimal_t *, const lmmc_decimal_context_t *, std::uint32_t *);
 using Unary = int (*)(lmmc_decimal_t *, const lmmc_decimal_t *,
@@ -460,10 +461,12 @@ struct exponent_parts {
 
 exponent_parts power_exponent(lmmc_numeric_real_view_t input, Execution &execution, bool roots = true);
 Interval trig_interval(Work &work, const Interval &x, bool cosine);
+Interval angle_interval(Work &work, const Interval &x, const Interval &y,
+                        bool negative_x, bool negative_y);
 
 Interval error_function(Work &work, lmmc_numeric_function_t function, lmmc_numeric_real_view_t input);
 Interval gamma_function(Work &work, lmmc_numeric_function_t function, lmmc_numeric_real_view_t input);
-Interval reflected_gamma(Work &work, lmmc_numeric_real_view_t input, const exponent_parts &phase);
+Interval reflected_gamma(Work &work, lmmc_numeric_real_view_t input, const exponent_parts &phase, bool psi);
 // Positive-real Stirling remainder for inputs at least work.precision()+8.
 Interval gamma_stirling_correction(Work &work, const Interval &input);
 Interval beta_function(Work &work, lmmc_numeric_real_view_t left, lmmc_numeric_real_view_t right);
@@ -471,6 +474,10 @@ Interval lambert_function(Work &work, lmmc_numeric_function_t function, lmmc_num
 Interval sine_integral(Work &work, lmmc_numeric_real_view_t input);
 Interval zeta_function(Work &work, lmmc_numeric_real_view_t input);
 Interval elliptic_integral(Work &work, lmmc_numeric_function_t function, lmmc_numeric_real_view_t input);
+Interval exponential_integral(Work &work, lmmc_numeric_function_t function,
+                              lmmc_numeric_real_view_t input);
+complex_enclosure special_complex(Work &work, lmmc_numeric_function_t function,
+    lmmc_numeric_real_view_t real, lmmc_numeric_real_view_t imaginary);
 lmmc_numeric_result_t special_real(lmmc_numeric_function_t function,
     lmmc_numeric_real_view_t input, const lmmc_numeric_context_t *context);
 

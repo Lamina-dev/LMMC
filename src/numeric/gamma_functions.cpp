@@ -1,5 +1,4 @@
-#include "certified_real.hpp"
-#include "decimal_arithmetic.hpp"
+#include "stirling_coefficients.hpp"
 
 namespace lmmc::numeric::certified {
 namespace {
@@ -38,11 +37,7 @@ Interval log1p(Work &work, const Interval &value) {
 class stirling {
 public:
     explicit stirling(Work &work)
-        : work_(work), tangent_(Allocator<Interval>(work.allocator())),
-          factorial_(work.integer(1)), fourth_power_(work.integer(4)),
-          epsilon_(work.small(1, -work.precision())) {
-        tangent_.push_back(work.integer(1));
-    }
+        : work_(work), coefficients_(work), epsilon_(work.small(1, -work.precision())) {}
 
     Interval correction(const Interval &x, bool psi = false) {
         // Bound the tail before forming a reciprocal that may underflow.
@@ -55,7 +50,7 @@ public:
         auto sum = work_.integer(0);
         for (std::uint64_t n = 1;; ++n) {
             work_.term(n);
-            auto term = work_.multiply(coefficient(n), power);
+            auto term = work_.multiply(coefficients_.coefficient(n), power);
             if (psi) term = work_.multiply(term, work_.integer(2 * n - 1));
             // DLMF 5.11(ii): positive-real Stirling remainders have the
             // first omitted term's sign and no greater magnitude. Doubling
@@ -106,39 +101,8 @@ public:
     }
 
 private:
-    Interval coefficient(std::uint64_t n) {
-        // tan(z)=sum t_n*z^(2n-1), tan'=1+tan^2. All operations in
-        // (2n-1)t_n=sum t_k*t_(n-k) are positive: unlike Bernoulli's
-        // subtractive recurrence, increasing n does not lose precision.
-        while (tangent_.size() < n) {
-            const auto m = static_cast<std::uint64_t>(tangent_.size()) + 1;
-            work_.term(m);
-            auto next = work_.integer(0);
-            for (std::uint64_t k = 1; k < m; ++k) {
-                work_.term(k);
-                next = work_.add(next, work_.multiply(tangent_[static_cast<std::size_t>(k - 1)],
-                    tangent_[static_cast<std::size_t>(m - k - 1)]));
-            }
-            tangent_.push_back(work_.divide(next, work_.integer(2 * m - 1)));
-        }
-        // Each correction restarts at n=1, but shares the tangent table.
-        if (n == 1) {
-            factorial_ = work_.integer(1);
-            fourth_power_ = work_.integer(4);
-        } else {
-            factorial_ = work_.multiply(factorial_, work_.integer(2 * n - 3));
-            factorial_ = work_.multiply(factorial_, work_.integer(2 * n - 2));
-            fourth_power_ = work_.multiply(fourth_power_, work_.integer(4));
-        }
-        auto numerator = work_.multiply(tangent_[static_cast<std::size_t>(n - 1)], factorial_);
-        auto denominator = work_.multiply(fourth_power_, work_.subtract(fourth_power_, work_.integer(1)));
-        return work_.divide(numerator, denominator);
-    }
-
     Work &work_;
-    std::vector<Interval, Allocator<Interval>> tangent_;
-    Interval factorial_;
-    Interval fourth_power_;
+    stirling_coefficients coefficients_;
     Decimal epsilon_;
     Interval constant_;
 };
@@ -226,31 +190,50 @@ Interval gamma_function(Work &work, lmmc_numeric_function_t function, lmmc_numer
     return function == LMMC_NUMERIC_GAMMA ? work.monotone(lmmc_decimal_exp_q, result) : std::move(result);
 }
 
-Interval reflected_gamma(Work &work, lmmc_numeric_real_view_t input, const exponent_parts &phase) {
+Interval reflected_gamma(Work &work, lmmc_numeric_real_view_t input, const exponent_parts &phase, bool psi) {
     const bool negative = phase.odd != (lmmc_decimal_sign(phase.remainder.get()) != 0);
     const auto scale = ratio_scale(input);
     // For t > 10^20, Gamma(1+t) > exp(t). The reduced nonzero distance
     // to an integer is at least 10^-MAX_PRECISION, and |sin(pi*t)| >= 2*dist.
-    if (scale > 20) throw FinalUnderflow{negative};
+    if (!psi && scale > 20) throw FinalUnderflow{negative};
     if (scale < -work.precision() - 2) {
-        // Convexity between 1/2 and 1 gives 1 < Gamma(1-t) < 1+2t.
         auto magnitude = work.negate(input.numerator);
-        auto inverse = work.negative(reciprocal(work, {magnitude.get(), input.denominator}));
-        auto lower = work.subtract(inverse, work.integer(2));
+        auto inverse = reciprocal(work, {magnitude.get(), input.denominator});
+        // psi(-t) = 1/t + psi(1-t), with -1 < psi(1-t) < 0 for 0<t<0.1.
+        // Convexity between 1/2 and 1 gives 1 < Gamma(1-t) < 1+2t.
+        if (!psi) inverse = work.negative(inverse);
+        auto lower = work.subtract(inverse, work.integer(psi ? 1 : 2));
         return {std::move(lower.lo), std::move(inverse.hi)};
     }
     // Reduce modulo two before rounding the input. Even when x rounds
     // to a pole, the exact remainder retains the distance and its side.
-    auto pi = pi_interval(work);
+    Interval factor;
     if (!phase.half) {
         auto reduced = work.ratio(phase.remainder.get(), phase.divisor.get());
         if (lmmc_decimal_sign(phase.remainder.get())) reduced = work.negative(reduced);
-        auto sine = trig_interval(work, work.multiply(pi, reduced), false);
+        auto pi = pi_interval(work);
+        auto angle = work.multiply(pi, reduced);
+        auto sine = trig_interval(work, angle, false);
         if (lmmc_decimal_sign(sine.lo.get()) || lmmc_decimal_is_zero(sine.lo.get())) throw Refine{};
-        pi = work.divide(pi, sine);
+        factor = work.divide(pi, sine);
+        if (psi) {
+            factor = work.multiply(factor, trig_interval(work, angle, true));
+            if (lmmc_decimal_sign(phase.remainder.get())) factor = work.negative(factor);
+        }
     }
+    if (psi) {
+        // DLMF 5.5.4. For large t, 0 < psi(1+t) - log(t) < 1/t.
+        auto value = [&] {
+            if (scale > work.precision() + 2)
+                return work.widen(log_magnitude_ratio(work, input), work.small(1, -work.precision()).get());
+            return stirling(work).logarithm(work.subtract(work.integer(1),
+                work.ratio(input.numerator, input.denominator)), true);
+        }();
+        return phase.half ? std::move(value) : work.subtract(value, factor);
+    }
+    if (phase.half) factor = pi_interval(work);
     auto reflected = work.subtract(work.integer(1), work.ratio(input.numerator, input.denominator));
-    auto logarithm = work.subtract(work.monotone(lmmc_decimal_ln_q, pi), stirling(work).logarithm(reflected));
+    auto logarithm = work.subtract(work.monotone(lmmc_decimal_ln_q, factor), stirling(work).logarithm(reflected));
     auto result = work.monotone(lmmc_decimal_exp_q, logarithm);
     return negative ? work.negative(result) : std::move(result);
 }

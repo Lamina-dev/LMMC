@@ -42,6 +42,7 @@ public:
 
 void gamma_kernel(Kernel &k, D *out, const D *shape, const D *x);
 void gamma_tail(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool logarithm = false);
+void normal_probability(Kernel &k, D *out, D *density, const D *z, bool centered);
 void gamma_log_argument(Kernel &k, D *out, const D *log_x, const D *shape,
     const D *log_scale, bool density, bool logarithm = false);
 void beta_log(Kernel &k, D *out, const D *a, const D *b);
@@ -68,7 +69,7 @@ void parameter_log_tail(Kernel &k, D *out, const lmmc_numeric_distribution_reque
 void log_quantile(Kernel &k, D *out, const lmmc_numeric_distribution_request_t &request,
     const D *log_probability, bool upper, const lmmc_numeric_context_t &target, std::uint32_t &status);
 void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
-    const D *p, const D *q, const D *first, const D *second,
+    lmmc_numeric_real_view_t p, lmmc_numeric_real_view_t q, const D *first, const D *second,
     const lmmc_numeric_context_t &target, std::uint32_t &status);
 
 } // namespace lmmc::numeric::distribution

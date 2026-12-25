@@ -3,7 +3,8 @@ project(LMMCNumeric LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
-option(BUILD_TESTING "Build numerical algorithm tests" OFF)
+option(BUILD_TESTING "Build tests" ON)
+option(LMMC_BUILD_TESTS "Build LMMC tests" ${PROJECT_IS_TOP_LEVEL})
 option(LMMC_NUMERIC_BUILD_SHARED "Build the shared numerical algorithm library" ON)
 option(LMMC_NUMERIC_WARNINGS_AS_ERRORS "Treat numerical algorithm warnings as errors" "${LMMC_DECIMAL_WARNINGS_AS_ERRORS}")
 
@@ -30,6 +31,7 @@ set(_numeric_sources context.cpp decimal_arithmetic.cpp real.cpp complex.cpp
     ode.cpp ode_common.cpp ode_explicit.cpp ode_implicit.cpp
     root.cpp quadrature.cpp quadrature_gaussian.cpp quadrature_adaptive.cpp
     quadrature_romberg.cpp quadrature_tanh_sinh.cpp special_real.cpp
+    special_complex.cpp exponential_integrals.cpp
     error_function.cpp gamma_functions.cpp lambert_functions.cpp integral_functions.cpp)
 if(LMMC_NUMERIC_BUILD_SHARED)
     add_library(lmmc_numeric SHARED ${_numeric_sources})
@@ -108,7 +110,7 @@ configure_package_config_file("${_lmmc_root}/cmake/numeric/LMMCNumericConfig.cma
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LMMCNumericConfig.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/LMMCNumeric)
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND LMMC_BUILD_TESTS)
     enable_testing()
     get_filename_component(_numeric_compiler_directory "${CMAKE_CXX_COMPILER}" DIRECTORY)
     foreach(_test numeric power inverse complex_functions elementary ode_explicit ode_implicit root quadrature
@@ -182,7 +184,7 @@ if(BUILD_TESTING)
                 add_test(NAME ${_name} COMMAND test_complex_functions fault ${_function})
                 list(APPEND _test_names ${_name})
             endforeach()
-            foreach(_part exact_components cuts_and_axes scales failures arguments)
+            foreach(_part exact_components cuts_and_axes scales failures arguments special)
                 set(_name test_complex_functions_${_part})
                 add_test(NAME ${_name} COMMAND test_complex_functions ${_part})
                 list(APPEND _test_names ${_name})
@@ -199,7 +201,7 @@ if(BUILD_TESTING)
                 add_test(NAME ${_name} COMMAND test_gamma_functions fault ${_function})
                 list(APPEND _test_names ${_name})
             endforeach()
-            foreach(_part exact_and_rounding recurrence extremes extreme_ratios failures integrals_and_zeta)
+            foreach(_part exact_and_rounding recurrence extremes extreme_ratios failures integrals_and_zeta exponential_integrals)
                 set(_name test_gamma_functions_${_part})
                 add_test(NAME ${_name} COMMAND test_gamma_functions ${_part})
                 list(APPEND _test_names ${_name})

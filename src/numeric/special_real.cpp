@@ -59,16 +59,17 @@ lmmc_numeric_result_t special_real(lmmc_numeric_function_t function,
         Execution execution(context);
         validate_view(input, execution);
         exponent_parts phase;
-        if (function == LMMC_NUMERIC_GAMMA) {
+        if (function == LMMC_NUMERIC_GAMMA || function == LMMC_NUMERIC_DIGAMMA) {
             if (lmmc_decimal_is_zero(input.numerator)) throw Failure{LMMC_NUMERIC_DOMAIN};
             if (lmmc_decimal_sign(input.numerator)) {
                 phase = power_exponent(input, execution, false);
                 if (lmmc_decimal_is_zero(phase.remainder.get())) throw Failure{LMMC_NUMERIC_DOMAIN};
             }
-        } else if (function == LMMC_NUMERIC_LOG_GAMMA || function == LMMC_NUMERIC_DIGAMMA)
+        } else if (function == LMMC_NUMERIC_LOG_GAMMA)
             positive(input);
         auto target = context->decimal;
         auto precision = target.precision;
+        if (function >= LMMC_NUMERIC_EI) precision += 12;
         if (function == LMMC_NUMERIC_ZETA && lmmc_decimal_sign(input.numerator) &&
             !lmmc_decimal_is_zero(input.numerator)) {
             const auto reduced = power_exponent(input, execution, false);
@@ -81,9 +82,10 @@ lmmc_numeric_result_t special_real(lmmc_numeric_function_t function,
             Work work(precision, execution, true);
             try {
                 auto value = [&] {
-                    if (phase.remainder) return reflected_gamma(work, input, phase);
+                    if (phase.remainder) return reflected_gamma(work, input, phase, function == LMMC_NUMERIC_DIGAMMA);
                     if (function == LMMC_NUMERIC_SI) return sine_integral(work, input);
                     if (function == LMMC_NUMERIC_ZETA) return zeta_function(work, input);
+                    if (function >= LMMC_NUMERIC_EI) return exponential_integral(work, function, input);
                     if (function >= LMMC_NUMERIC_ELLIPTIC_E) return elliptic_integral(work, function, input);
                     if (function >= LMMC_NUMERIC_GAMMA && function <= LMMC_NUMERIC_DIGAMMA)
                         return gamma_function(work, function, input);

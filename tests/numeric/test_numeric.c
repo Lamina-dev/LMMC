@@ -258,7 +258,7 @@ static int rational_root_boundaries(void) {
 }
 
 static int invalid_enums(void) {
-    const int invalid[] = {-1, 99};
+    const int invalid[] = {-1, LMMC_NUMERIC_LI + 1, 99};
     lmmc_numeric_context_t context;
     lmmc_decimal_t *one = number("1");
     lmmc_numeric_real_view_t input = {one, NULL};

@@ -317,8 +317,30 @@ static int inverses(int selected_row, int selected_precision, int selected_part)
         CHECK(residual.code == LMMC_NUMERIC_OK && close_to(residual.value, "1e-30", "1e-94", &context));
         lmmc_decimal_delete(root.value);
         lmmc_decimal_delete(residual.value);
+        if (i != LMMC_NUMERIC_DIST_NORMAL) {
+            lmmc_decimal_t *tail = number("1e-2000");
+            request.operation = LMMC_NUMERIC_DIST_QUANTILE;
+            request.argument.numerator = tail;
+            request.maximum_iterations = 128;
+            root = lmmc_numeric_distribution_q(&request, &context);
+            lmmc_decimal_delete(tail);
+            CHECK(root.code == LMMC_NUMERIC_OK && root.value);
+            request.operation = LMMC_NUMERIC_DIST_CUMULATIVE;
+            request.argument.numerator = root.value;
+            residual = lmmc_numeric_distribution_q(&request, &context);
+            CHECK(residual.code == LMMC_NUMERIC_OK && close_to(residual.value, "1e-2000", "1e-94", &context));
+            lmmc_decimal_delete(root.value);
+            lmmc_decimal_delete(residual.value);
+        }
         lmmc_decimal_delete(a);
         lmmc_decimal_delete(b);
+    }
+    if (selected_row < 0 || selected_row == LMMC_NUMERIC_DIST_BETA) {
+        /* B(a,1) has quantile p^(1/a), far from the mean even for moderate p. */
+        lmmc_numeric_result_t root = evaluate(LMMC_NUMERIC_DIST_BETA, LMMC_NUMERIC_DIST_QUANTILE,
+            "0.1", "0.001", "1", 0, 0, 64, &context);
+        CHECK(root.code == LMMC_NUMERIC_OK && close_to(root.value, "1e-1000", "1e-94", &context));
+        lmmc_decimal_delete(root.value);
     }
     return 1;
 }
@@ -360,6 +382,71 @@ static int boundaries(void) {
     result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
         "0.975", "0", "1", 0, 0, 1, &context);
     CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && !result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.99999999999999999999" "99999999999999999999" "99999999999999999997", "-3", "2", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value, "29.6607791363649", "0", &context));
+    lmmc_decimal_delete(result.value);
+    CHECK(lmmc_numeric_context_init(&context, 100));
+    /* mpmath, sqrt(2)*erfinv(2*p-1), at 520 decimal digits. */
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.99999999999999999999" "99999999999999999999", "0", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && (result.status & LMMC_DECIMAL_INEXACT));
+    CHECK(close_to(result.value,
+        "13.31092137142517089002950095670122497774634001460023213993556985279169638685268914025172033050140032",
+        "0", &context));
+    lmmc_decimal_delete(result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "1e-300", "0", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value,
+        "-37.04709629936119923722296250786043684434528843801194292883830683108408196069397541165344778090013002",
+        "0", &context));
+    lmmc_decimal_delete(result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.975", "0", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value,
+        "1.959963984540054235524594430520551527955550077869548398476952646361635274144882667798254709492814206",
+        "0", &context));
+    lmmc_decimal_delete(result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.50000000000000000000000000000000000001", "0", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value,
+        "2.506628274631000502415765284811045253006986740609938316629923576342293654608104468445691212040462110e-38",
+        "0", &context));
+    lmmc_decimal_delete(result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.8413447460685429485852325456320379224779129667266043909873944502429914419872048295008849184056393275",
+        "-1", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value,
+        "-1.168434224545215468704546495304290559753584720617422176458710430726693833273119525337738732024659953e-100",
+        "0", &context));
+    lmmc_decimal_delete(result.value);
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "1e-40", "0", "1", 0, 0, 1, &context);
+    CHECK(result.code == LMMC_NUMERIC_NONCONVERGENCE && !result.value);
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    result = evaluate(LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+        "0.50000000000000000000000000000000000001", "0", "1", 0, 0, 1000, &context);
+    CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value, "2.50662827463100e-38", "0", &context));
+    lmmc_decimal_delete(result.value);
+    {
+        lmmc_decimal_t *n = number("1e80");
+        lmmc_decimal_t *d = number("1" "00000000000000000000" "00000000000000000000"
+                                     "00000000000000000000" "00000000000000000001");
+        lmmc_decimal_t *zero = number("0"), *one = number("1");
+        lmmc_numeric_distribution_request_t request = {LMMC_NUMERIC_DIST_NORMAL, LMMC_NUMERIC_DIST_QUANTILE,
+            {n, d}, {zero, NULL}, {one, NULL}, 0, 0, 1000};
+        result = lmmc_numeric_distribution_q(&request, &context);
+        CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value, "18.9916358788202", "0", &context));
+        lmmc_decimal_delete(result.value);
+        request.argument.numerator = one;
+        result = lmmc_numeric_distribution_q(&request, &context);
+        CHECK(result.code == LMMC_NUMERIC_OK && close_to(result.value, "-18.9916358788202", "0", &context));
+        lmmc_decimal_delete(result.value);
+        lmmc_decimal_delete(n);
+        lmmc_decimal_delete(d);
+        lmmc_decimal_delete(zero);
+        lmmc_decimal_delete(one);
+    }
     CHECK(lmmc_numeric_context_init(&context, 3));
     CHECK(lmmc_decimal_context_set_emin(&context.decimal, -2));
     CHECK(lmmc_decimal_context_set_emax(&context.decimal, 2));

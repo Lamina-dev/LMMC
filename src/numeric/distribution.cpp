@@ -5,7 +5,7 @@
 namespace lmmc::numeric::distribution {
 namespace {
 std::int64_t precision_for(const lmmc_numeric_distribution_request_t &r,
-    const Execution &execution) {
+    const Execution &execution, Decimal &complement) {
     const auto &context = execution.context();
     Decimal scratch;
     auto significant_digits = [&](const D *value) {
@@ -27,9 +27,7 @@ std::int64_t precision_for(const lmmc_numeric_distribution_request_t &r,
         return digits - zeros;
     };
     std::int64_t precision = context.decimal.precision;
-    auto retain = [&](lmmc_numeric_real_view_t v) {
-        auto digits = significant_digits(v.numerator);
-        if (v.denominator) digits = std::max(digits, significant_digits(v.denominator));
+    auto retain_digits = [&](std::size_t digits) {
         // Retain distances from support boundaries and central probabilities.
         // Normal centering subtracts two normalized ratios, so it needs two widths.
         const std::int64_t widths = r.distribution == LMMC_NUMERIC_DIST_NORMAL ? 2 : 1;
@@ -39,10 +37,47 @@ std::int64_t precision_for(const lmmc_numeric_distribution_request_t &r,
         precision = std::max(precision,
             context.decimal.precision + widths * static_cast<std::int64_t>(digits));
     };
+    auto retain = [&](lmmc_numeric_real_view_t v) {
+        auto digits = significant_digits(v.numerator);
+        if (v.denominator) digits = std::max(digits, significant_digits(v.denominator));
+        retain_digits(digits);
+    };
     retain(r.first);
     if (r.distribution == LMMC_NUMERIC_DIST_NORMAL || r.distribution == LMMC_NUMERIC_DIST_F ||
         r.distribution == LMMC_NUMERIC_DIST_GAMMA || r.distribution == LMMC_NUMERIC_DIST_BETA) retain(r.second);
-    if (r.distribution < LMMC_NUMERIC_DIST_BINOMIAL) retain(r.argument);
+    if (r.distribution == LMMC_NUMERIC_DIST_NORMAL && r.operation == LMMC_NUMERIC_DIST_QUANTILE) {
+        auto p = r.argument;
+        const auto scale = certified::ratio_scale(p);
+        // Only adjacent adjusted exponents can put p in the upper half.
+        // Form d-n before division, at input width, not at the solver precision.
+        if (scale == -1 || scale == 0) {
+            const auto width = std::max(significant_digits(p.numerator),
+                p.denominator ? significant_digits(p.denominator) : std::size_t{1});
+            auto work = context;
+            if (width >= LMMC_DECIMAL_MAX_PRECISION ||
+                !lmmc_decimal_context_init(&work.decimal, static_cast<std::int64_t>(width) + 1))
+                throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
+            execution.digits(width + 1);
+            std::uint32_t flags = 0;
+            Arithmetic a(&work, flags);
+            complement = a.make();
+            if (!p.denominator) a.integer(complement.get(), 1);
+            a.subtract(complement.get(), p.denominator ? p.denominator : complement.get(), p.numerator);
+            if (a.compare(complement.get(), p.numerator) < 0) p.numerator = complement.get();
+        }
+        // The centered integral uses an exact numerator difference. Extra
+        // input width is still needed if location cancels the scaled root
+        // or an extreme scale requires the logarithmic solver.
+        if (!Arithmetic::zero(r.first.numerator) || has_parameter_limits(r, precision + 32)) {
+            auto denominator_digits = p.denominator ? significant_digits(p.denominator) : 1;
+            const auto tail_scale = certified::ratio_scale(p);
+            if (tail_scale < 0) {
+                const auto shift = static_cast<std::uint64_t>(-tail_scale);
+                denominator_digits = shift < denominator_digits ? denominator_digits - static_cast<std::size_t>(shift) : 0;
+            }
+            retain_digits(std::max(significant_digits(p.numerator), denominator_digits));
+        }
+    } else if (r.distribution < LMMC_NUMERIC_DIST_BINOMIAL) retain(r.argument);
     if (precision > LMMC_DECIMAL_MAX_PRECISION - 32) throw Failure{LMMC_NUMERIC_RESOURCE_LIMIT};
     // When a beta shape is tiny, the opposite tail can be O(shape).
     // Retain its digits through log-normalizer cancellation and expm1.
@@ -253,12 +288,15 @@ void continuous(Kernel &k, D *out, lmmc_numeric_distribution_t family,
             a.add(v[1], v[1], v[2]); a.add(v[1], v[1], k.log_root_tau.get());
             a.negate(v[1], v[1]); k.exponential(out, v[1]);
         } else {
-            const bool positive = a.compare(v[0], k.zero.get()) > 0;
-            a.multiply(v[1], v[0], v[0]); a.multiply(v[1], v[1], k.half.get());
-            const bool complement_tail = positive != upper;
-            gamma_tail(k, out, k.half.get(), v[1], !complement_tail);
-            a.multiply(out, out, k.half.get());
-            if (complement_tail) a.add(out, out, k.half.get());
+            const bool complement_tail = (a.compare(v[0], k.zero.get()) > 0) != upper;
+            a.abs(v[0], v[0]);
+            if (complement_tail) {
+                // Q(z) <= exp(-z^2/2)/2; avoid underflow in a negligible complement.
+                a.integer(v[1], k.context.decimal.precision);
+                if (a.compare(v[0], v[1]) >= 0) { a.integer(out, 1); return; }
+            }
+            normal_probability(k, out, v[1], v[0], false);
+            if (complement_tail) a.subtract(out, k.one.get(), out);
         }
         return;
     }
@@ -720,7 +758,8 @@ extern "C" lmmc_numeric_result_t lmmc_numeric_distribution_q(
         Execution execution(context);
         validate(request, execution);
         const auto &r = *request;
-        Kernel k(*context, precision_for(r, execution), r.maximum_iterations);
+        Decimal complement;
+        Kernel k(*context, precision_for(r, execution, complement), r.maximum_iterations);
         auto &a = k.a;
         auto value = a.make();
         std::uint32_t status = 0;
@@ -740,15 +779,31 @@ extern "C" lmmc_numeric_result_t lmmc_numeric_distribution_q(
         if (has_parameter_limits(r, k.context.decimal.precision) &&
             parameter_limits(k, value.get(), r, *context, status)) return publish();
         Values v(a, 5);
+        lmmc_numeric_real_view_t other{};
         if (r.operation == LMMC_NUMERIC_DIST_QUANTILE) {
             const D *denominator = r.argument.denominator ? r.argument.denominator : k.one.get();
-            a.subtract(v[4], denominator, r.argument.numerator);
-            if (a.compare(r.argument.numerator, k.zero.get()) <= 0 || a.compare(v[4], k.zero.get()) <= 0)
+            if (!complement) a.subtract(v[4], denominator, r.argument.numerator);
+            other = {complement ? complement.get() : v[4], denominator};
+            if (a.compare(r.argument.numerator, k.zero.get()) <= 0 || a.compare(other.numerator, k.zero.get()) <= 0)
                 throw Failure{LMMC_NUMERIC_DOMAIN};
-            const lmmc_numeric_real_view_t other{v[4], denominator};
-            const auto tiny = k.context.decimal.emin + k.context.decimal.precision;
-            if (certified::ratio_scale(r.argument) < tiny || certified::ratio_scale(other) < tiny) {
-                const bool upper = certified::ratio_scale(other) < tiny;
+            const auto side = a.compare(other.numerator, r.argument.numerator);
+            const bool upper = side < 0;
+            const auto tail = certified::ratio_scale(upper ? other : r.argument);
+            // Invert algebraic tails in log coordinates before bracketing
+            // would consume one iteration per binary exponent.
+            const bool two_shapes = r.distribution == LMMC_NUMERIC_DIST_F || r.distribution == LMMC_NUMERIC_DIST_BETA;
+            const bool algebraic = r.distribution == LMMC_NUMERIC_DIST_STUDENT_T ? side != 0 :
+                (two_shapes || (!upper && r.distribution != LMMC_NUMERIC_DIST_NORMAL));
+            const auto shape = two_shapes && upper ? r.second : r.first;
+            if (tail < k.context.decimal.emin + k.context.decimal.precision ||
+                (algebraic && (tail < -k.target || certified::ratio_scale(shape) < -1))) {
+                if (r.distribution != LMMC_NUMERIC_DIST_NORMAL &&
+                    a.compare(r.first.numerator, k.zero.get()) <= 0)
+                    throw Failure{LMMC_NUMERIC_DOMAIN};
+                if (r.distribution != LMMC_NUMERIC_DIST_STUDENT_T &&
+                    r.distribution != LMMC_NUMERIC_DIST_CHI_SQUARED &&
+                    a.compare(r.second.numerator, k.zero.get()) <= 0)
+                    throw Failure{LMMC_NUMERIC_DOMAIN};
                 k.log_ratio(v[3], upper ? other : r.argument);
                 log_quantile(k, value.get(), r, v[3], upper, *context, status);
                 return publish();
@@ -771,9 +826,7 @@ extern "C" lmmc_numeric_result_t lmmc_numeric_distribution_q(
         if (r.distribution >= LMMC_NUMERIC_DIST_BINOMIAL) discrete(k, value.get(), r, v[0], v[2]);
         else {
             if (r.operation == LMMC_NUMERIC_DIST_QUANTILE) {
-                const D *denominator = r.argument.denominator ? r.argument.denominator : k.one.get();
-                k.ratio(v[3], r.argument); k.ratio(v[4], {v[4], denominator});
-                quantile(k, value.get(), r.distribution, v[3], v[4], v[0], v[1], *context, status);
+                quantile(k, value.get(), r.distribution, r.argument, other, v[0], v[1], *context, status);
             } else if (!scaled_argument(k, value.get(), r, v[0], v[1])) {
                 k.ratio(v[3], r.argument);
                 if (r.distribution == LMMC_NUMERIC_DIST_BETA) k.complement(v[4], r.argument);

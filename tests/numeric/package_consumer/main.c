@@ -185,7 +185,7 @@ int main(void) {
     lmmc_numeric_ode_request_t request = {
         LMMC_NUMERIC_ODE_EULER, 1, ode_values[0], state, times, 3,
         {ode_values[2], ode_values[0], NULL, ode_values[0], ode_values[0], NULL, 8, 0},
-        exponential_rhs, NULL, NULL, NULL
+        exponential_rhs, NULL, NULL, NULL, 0, NULL, 0, 0
     };
     lmmc_numeric_ode_result_t ode = lmmc_numeric_ode_solve_q(&request, &context);
     REQUIRE(ode.code == LMMC_NUMERIC_OK && ode.stop == LMMC_NUMERIC_ODE_COMPLETE);

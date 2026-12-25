@@ -76,19 +76,19 @@ void small_shape_upper(Kernel &k, D *out, const D *shape, const D *x) {
     k.probability(out);
 }
 
-void upper_fraction(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool log_output) {
+void upper_denominator(Kernel &k, D *out, const D *shape, const D *x) {
     auto &a = k.a;
-    Values v(a, 13);
+    Values v(a, 10);
     a.subtract(v[0], x, shape); a.add(v[0], v[0], k.one.get());
     // Modified Lentz; the sentinel is tied to the actual working precision.
     lmmc_decimal_triple_t t{LMMC_DECIMAL_FINITE, 0, 0, 1, -2 * k.context.decimal.precision};
     std::uint32_t flags = 0;
-    const int ok = lmmc_decimal_from_triple_q(v[12], &t, &flags);
-    a.check(ok, flags, v[12]);
+    const int ok = lmmc_decimal_from_triple_q(v[3], &t, &flags);
+    a.check(ok, flags, v[3]);
     auto nonzero = [&](D *value) {
-        if (Arithmetic::zero(value)) a.copy(value, v[12]);
+        if (Arithmetic::zero(value)) a.copy(value, v[3]);
     };
-    nonzero(v[0]); a.copy(v[1], v[0]); a.integer(v[2], 0); a.copy(v[3], v[0]);
+    nonzero(v[0]); a.copy(v[1], v[0]); a.integer(v[2], 0); a.copy(out, v[0]);
     unsigned stable = 0;
     bool converged = false;
     for (std::size_t n = 0; n < k.iterations; ++n) {
@@ -99,16 +99,71 @@ void upper_fraction(Kernel &k, D *out, const D *shape, const D *x, bool upper, b
         a.multiply(v[7], v[5], v[2]); a.add(v[2], v[6], v[7]); nonzero(v[2]);
         a.divide(v[2], k.one.get(), v[2]);
         a.divide(v[7], v[5], v[1]); a.add(v[1], v[6], v[7]); nonzero(v[1]);
-        a.multiply(v[8], v[1], v[2]); a.multiply(v[3], v[3], v[8]);
+        a.multiply(v[8], v[1], v[2]); a.multiply(out, out, v[8]);
         a.subtract(v[9], v[8], k.one.get());
         stable = k.small(v[9], k.one.get()) ? stable + 1 : 0;
         if (stable >= 3 || Arithmetic::zero(v[5])) { converged = true; break; }
     }
-    if (!converged || a.compare(v[3], k.zero.get()) <= 0) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
-    gamma_kernel(k, v[10], shape, x);
-    k.logarithm(v[11], v[3]); a.subtract(v[10], v[10], v[11]);
-    from_log(k, out, v[10], !upper, log_output);
+    if (!converged || a.compare(out, k.zero.get()) <= 0) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
 }
+
+void upper_fraction(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool log_output) {
+    Values v(k.a, 2);
+    upper_denominator(k, v[0], shape, x);
+    gamma_kernel(k, v[1], shape, x);
+    k.logarithm(v[0], v[0]); k.a.subtract(v[1], v[1], v[0]);
+    from_log(k, out, v[1], !upper, log_output);
+}
+
+void lower_series(Kernel &k, D *sum, const D *shape, const D *x, const D *tolerance) {
+    auto &a = k.a;
+    Values v(a, 5);
+    auto *term = v[0], *denominator = v[1], *ratio = v[2], *tail = v[3], *bound = v[4];
+    a.integer(term, 1); a.integer(sum, 1); a.copy(denominator, shape);
+    for (std::size_t n = 0; n < k.iterations; ++n) {
+        a.execution.step();
+        a.add(denominator, denominator, k.one.get());
+        a.divide(ratio, x, denominator); a.multiply(term, term, ratio);
+        a.add(sum, sum, term);
+        if (a.compare(ratio, k.one.get()) < 0) {
+            // All subsequent ratios decrease: a geometric majorant bounds
+            // the unsummed positive tail, also at x=a for large shapes.
+            a.subtract(tail, k.one.get(), ratio);
+            a.divide(tail, term, tail);
+            a.multiply(bound, sum, tolerance);
+            if (a.compare(tail, bound) <= 0) return;
+        }
+    }
+    throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
+}
+}
+
+void normal_probability(Kernel &k, D *out, D *density, const D *z, bool centered) {
+    auto &a = k.a;
+    if (Arithmetic::zero(z) && !centered) { a.copy(out, k.half.get()); return; }
+    Values v(a, 3);
+    auto *x = v[0], *ratio = v[1], *scratch = v[2];
+    a.multiply(x, z, z); a.multiply(x, x, k.half.get());
+    k.constant();
+    a.add(scratch, x, k.log_root_tau.get()); a.negate(scratch, scratch);
+    k.exponential(density, scratch);
+    // For z <= 6, Q(z) >= Q(6) > 9e-10. Ten extra places in the
+    // positive series cover the subtraction without a slow fraction at z ~ 2.
+    a.integer(scratch, 18);
+    if (a.compare(x, scratch) <= 0) {
+        a.text(scratch, "1e-10"); a.multiply(scratch, scratch, k.epsilon.get());
+        lower_series(k, ratio, k.half.get(), x, scratch);
+        a.multiply(ratio, ratio, z); a.multiply(out, density, ratio);
+        if (!centered) a.subtract(out, k.half.get(), out);
+    } else {
+        // Q(z)/phi(z) = z/(2 F), where F is the upper gamma denominator.
+        upper_denominator(k, ratio, k.half.get(), x);
+        a.multiply(ratio, ratio, k.two.get()); a.divide(ratio, z, ratio);
+        a.multiply(out, density, ratio);
+        if (Arithmetic::zero(out)) throw Failure{LMMC_NUMERIC_RANGE, LMMC_DECIMAL_UNDERFLOW |
+            LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED};
+        if (centered) a.subtract(out, k.half.get(), out);
+    }
 }
 
 void gamma_tail(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool log_output) {
@@ -117,7 +172,7 @@ void gamma_tail(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool 
         if (log_output && !upper) throw Failure{LMMC_NUMERIC_RANGE};
         a.integer(out, upper && !log_output ? 1 : 0); return;
     }
-    Values v(a, 8);
+    Values v(a, 3);
     if (a.compare(shape, k.one.get()) < 0 && a.compare(x, k.one.get()) <= 0) {
         k.logarithm(v[0], x); a.multiply(v[0], v[0], shape); a.negate(v[0], v[0]);
         if (upper || a.compare(v[0], k.half.get()) < 0) {
@@ -129,30 +184,15 @@ void gamma_tail(Kernel &k, D *out, const D *shape, const D *x, bool upper, bool 
     }
     a.add(v[0], shape, k.one.get());
     if (a.compare(x, v[0]) >= 0) { upper_fraction(k, out, shape, x, upper, log_output); return; }
-    a.integer(v[1], 1); a.integer(v[2], 1); a.copy(v[3], shape);
-    bool converged = false;
-    for (std::size_t n = 0; n < k.iterations; ++n) {
-        a.execution.step();
-        a.add(v[3], v[3], k.one.get());
-        a.divide(v[4], x, v[3]); a.multiply(v[1], v[1], v[4]);
-        a.add(v[2], v[2], v[1]);
-        if (a.compare(v[4], k.one.get()) < 0) {
-            // All subsequent ratios decrease: a geometric majorant bounds
-            // the unsummed positive tail, also at x=a for large shapes.
-            a.subtract(v[5], k.one.get(), v[4]);
-            a.divide(v[5], v[1], v[5]);
-            if (k.small(v[5], v[2])) { converged = true; break; }
-        }
-    }
-    if (!converged) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
-    gamma_kernel(k, v[6], shape, x);
-    k.logarithm(v[7], v[2]); a.add(v[6], v[6], v[7]);
-    k.logarithm(v[7], shape); a.subtract(v[6], v[6], v[7]);
+    lower_series(k, v[0], shape, x, k.epsilon.get());
+    gamma_kernel(k, v[1], shape, x);
+    k.logarithm(v[2], v[0]); a.add(v[1], v[1], v[2]);
+    k.logarithm(v[2], shape); a.subtract(v[1], v[1], v[2]);
     // A small upper tail cannot be obtained by subtracting a rounded P.
-    if (upper && a.compare(v[6], k.zero.get()) >= 0) {
+    if (upper && a.compare(v[1], k.zero.get()) >= 0) {
         upper_fraction(k, out, shape, x, true, log_output); return;
     }
-    from_log(k, out, v[6], upper, log_output);
+    from_log(k, out, v[1], upper, log_output);
 }
 
 void gamma_log_argument(Kernel &k, D *out, const D *log_x, const D *shape,

@@ -1,20 +1,51 @@
 #include "distribution_internal.hpp"
 
 namespace lmmc::numeric::distribution {
-
-void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
-    const D *p, const D *q, const D *first, const D *second,
-    const lmmc_numeric_context_t &target, std::uint32_t &status) {
+namespace {
+void normal_root(Kernel &k, D *z, const D *probability, lmmc_numeric_real_view_t p,
+    lmmc_numeric_real_view_t q) {
     auto &a = k.a;
-    Values v(a, 18);
-    const bool symmetric = family == LMMC_NUMERIC_DIST_NORMAL || family == LMMC_NUMERIC_DIST_STUDENT_T;
-    const bool reflect = symmetric && a.compare(p, q) < 0;
-    const bool upper = symmetric || a.compare(p, q) > 0;
-    const D *probability = a.compare(p, q) < 0 ? p : q;
-    if (!symmetric && !upper) probability = p;
+    Values v(a, 6);
+    auto *distance = v[0], *image = v[1], *density = v[2], *residual = v[3];
+    auto *step = v[4], *scratch = v[5];
+    a.rational(scratch, 1, 8);
+    const bool centered = a.compare(probability, scratch) >= 0;
+    k.constant();
+    if (centered) {
+        // p and q have a common denominator. Subtract before dividing so
+        // even a displacement below one working ulp of 1/2 survives.
+        a.subtract(distance, p.numerator, q.numerator); a.abs(distance, distance);
+        a.divide(distance, distance, q.denominator); a.multiply(distance, distance, k.half.get());
+        probability = distance;
+        k.exponential(scratch, k.log_root_tau.get()); a.multiply(z, distance, scratch);
+    } else {
+        // Invert the leading Mills term: z^2 ~ w - log(w) - log(2*pi).
+        k.logarithm(z, probability); a.multiply(z, z, k.two.get()); a.negate(z, z);
+        k.logarithm(scratch, z); a.subtract(z, z, scratch);
+        a.multiply(scratch, k.two.get(), k.log_root_tau.get()); a.subtract(z, z, scratch);
+        a.sqrt(z, z);
+    }
+    for (std::size_t n = 0; n < k.iterations; ++n) {
+        a.execution.step();
+        normal_probability(k, image, density, z, centered);
+        if (centered) a.subtract(residual, probability, image);
+        else a.subtract(residual, image, probability);
+        // Halley's correction uses phi'(z) = -z phi(z). Check both
+        // probability and displacement before the affine transformation.
+        a.divide(step, residual, density);
+        if (k.small(residual, probability) && k.small(step, z)) return;
+        a.multiply(scratch, z, step); a.multiply(scratch, scratch, k.half.get());
+        a.subtract(scratch, k.one.get(), scratch);
+        a.divide(step, step, scratch); a.add(z, z, step);
+    }
+    throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
+}
+
+void bracketed_root(Kernel &k, Values &v, lmmc_numeric_distribution_t family, const D *probability,
+    const D *first, const D *second, bool upper, bool median) {
+    auto &a = k.a;
     lmmc_numeric_distribution_t normalized = family;
     const D *alpha = first, *beta = second;
-    if (family == LMMC_NUMERIC_DIST_NORMAL) { alpha = k.zero.get(); beta = k.one.get(); }
     if (family == LMMC_NUMERIC_DIST_GAMMA) beta = k.one.get();
     if (family == LMMC_NUMERIC_DIST_CHI_SQUARED) {
         normalized = LMMC_NUMERIC_DIST_GAMMA;
@@ -25,19 +56,19 @@ void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
     if (family == LMMC_NUMERIC_DIST_BETA) {
         a.add(v[2], first, second); a.divide(v[2], first, v[2]);
     } else a.multiply(v[2], v[1], k.half.get());
-    if (symmetric && a.compare(p, q) == 0) a.integer(v[2], 0);
+    if (median) a.integer(v[2], 0);
     else {
         bool bracketed = family == LMMC_NUMERIC_DIST_BETA;
         for (std::size_t n = 0; !bracketed && n < k.iterations; ++n) {
             a.execution.step();
             continuous(k, v[3], normalized, v[1], alpha, beta, false, upper);
-            const int order = a.compare(v[3], probability);
+            const int comparison = a.compare(v[3], probability);
             a.subtract(v[14], v[3], probability); a.abs(v[14], v[14]);
             // Start at the closer bracket endpoint; its residual and Newton
             // step below also certify roots lying exactly on that endpoint.
             a.copy(v[2], n == 0 || a.compare(v[14], v[15]) <= 0 ? v[1] : v[0]);
             a.copy(v[15], v[14]);
-            if (upper ? order <= 0 : order >= 0) bracketed = true;
+            if (upper ? comparison <= 0 : comparison >= 0) bracketed = true;
             else {
                 a.copy(v[0], v[1]); a.multiply(v[1], v[1], k.two.get());
             }
@@ -48,14 +79,6 @@ void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
             a.add(v[2], v[0], v[1]); a.multiply(v[2], v[2], k.half.get());
         }
     }
-    // The final tail residual allows three guard digits. Resolve the working
-    // root before its single final rounding, including affine cancellation.
-    const auto digits = k.target > 3 ? k.target - 3 : 1;
-    lmmc_decimal_triple_t t{LMMC_DECIMAL_FINITE, 0, 0, 1, -digits};
-    std::uint32_t flags = 0;
-    const int ok = lmmc_decimal_from_triple_q(v[4], &t, &flags);
-    a.check(ok, flags, v[4]);
-    a.multiply(v[5], v[4], probability);
     bool converged = false;
     for (std::size_t n = 0; n < k.iterations; ++n) {
         a.execution.step();
@@ -82,6 +105,33 @@ void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
         a.copy(v[2], v[11]);
     }
     if (!converged) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
+}
+} // namespace
+
+void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
+    lmmc_numeric_real_view_t p, lmmc_numeric_real_view_t q, const D *first, const D *second,
+    const lmmc_numeric_context_t &target, std::uint32_t &status) {
+    auto &a = k.a;
+    const bool normal = family == LMMC_NUMERIC_DIST_NORMAL;
+    Values v(a, normal ? 6 : 18);
+    const bool symmetric = normal || family == LMMC_NUMERIC_DIST_STUDENT_T;
+    const int order = a.compare(p.numerator, q.numerator);
+    const bool reflect = symmetric && order < 0;
+    const bool upper = symmetric || order > 0;
+    auto *probability = v[4];
+    a.divide(probability, order > 0 ? q.numerator : p.numerator, q.denominator);
+    // The final tail residual allows three guard digits. Resolve the working
+    // root before its single final rounding, including affine cancellation.
+    const auto digits = k.target > 3 ? k.target - 3 : 1;
+    lmmc_decimal_triple_t t{LMMC_DECIMAL_FINITE, 0, 0, 1, -digits};
+    std::uint32_t flags = 0;
+    const int ok = lmmc_decimal_from_triple_q(v[5], &t, &flags);
+    a.check(ok, flags, v[5]);
+    a.multiply(v[5], v[5], probability);
+    if (normal) {
+        if (!order) a.integer(v[2], 0);
+        else normal_root(k, v[2], probability, p, q);
+    } else bracketed_root(k, v, family, probability, first, second, upper, symmetric && !order);
     if (reflect) a.negate(v[2], v[2]);
     if (family == LMMC_NUMERIC_DIST_NORMAL) a.fma(out, v[2], second, first);
     else if (family == LMMC_NUMERIC_DIST_GAMMA) a.multiply(out, v[2], second);
@@ -92,12 +142,9 @@ void quantile(Kernel &k, D *out, lmmc_numeric_distribution_t family,
     final.round(out, out);
     if (final_flags & (LMMC_DECIMAL_UNDERFLOW | LMMC_DECIMAL_OVERFLOW))
         throw Failure{LMMC_NUMERIC_RANGE, final_flags};
-    const bool final_upper = a.compare(p, q) > 0;
-    const D *final_probability = final_upper ? q : p;
-    continuous(k, v[14], family, out, first, second, false, final_upper);
-    a.subtract(v[15], v[14], final_probability); a.abs(v[15], v[15]);
-    a.multiply(v[16], final_probability, v[4]);
-    if (a.compare(v[15], v[16]) > 0) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
+    continuous(k, v[0], family, out, first, second, false, order > 0);
+    a.subtract(v[1], v[0], probability); a.abs(v[1], v[1]);
+    if (a.compare(v[1], v[5]) > 0) throw Failure{LMMC_NUMERIC_NONCONVERGENCE};
     status = final_flags;
 }
 

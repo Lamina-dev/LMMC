@@ -30,7 +30,11 @@ typedef enum lmmc_numeric_code {
     LMMC_NUMERIC_INTERRUPTED,
     LMMC_NUMERIC_RANGE,
     LMMC_NUMERIC_NONCONVERGENCE,
-    LMMC_NUMERIC_INTERNAL_INVARIANT
+    LMMC_NUMERIC_INTERNAL_INVARIANT,
+    /* No result: an iteration stopped improving, or exhausted its step cap.
+     * Neither stop is an external work-budget failure. */
+    LMMC_NUMERIC_STAGNATION,
+    LMMC_NUMERIC_ITERATION_LIMIT
 } lmmc_numeric_code_t;
 
 /* All temporary Decimal values and returned values use allocator. Its callback
@@ -107,19 +111,26 @@ typedef enum lmmc_numeric_function {
     LMMC_NUMERIC_SI,
     LMMC_NUMERIC_ZETA,
     LMMC_NUMERIC_ELLIPTIC_E,
-    LMMC_NUMERIC_ELLIPTIC_K
+    LMMC_NUMERIC_ELLIPTIC_K,
+    LMMC_NUMERIC_EI,
+    LMMC_NUMERIC_E1,
+    LMMC_NUMERIC_CI,
+    LMMC_NUMERIC_LI
 } lmmc_numeric_function_t;
 
 /* ASIN/ACOS require [-1,1]. ATAN accepts the extended real axis, with signed
  * infinity mapping to signed pi/2. Odd functions and EXPM1/LOG1P preserve
  * signed real zero. ACOSH requires [1,infinity), ATANH requires (-1,1),
  * LOG1P requires (-1,infinity). COT/CSC at zero are DOMAIN.
- * GAMMA excludes zero and negative integers. LOG_GAMMA and DIGAMMA require
+ * GAMMA and DIGAMMA exclude zero and negative integers. LOG_GAMMA requires
  * positive real inputs.
  * LAMBERT_W requires [-1/e,infinity); LAMBERT_W_MINUS_ONE requires [-1/e,0).
  * Branch tests use the exact borrowed ratio. ERF and LAMBERT_W preserve
  * signed zero. ERFC is evaluated directly in its small positive tail.
  * SI integrates sin(t)/t from zero. ZETA excludes the pole at one.
+ * EI requires x != 0 and takes the real principal value for negative x.
+ * E1 and CI require x > 0. LI is the unshifted principal value EI(ln x)
+ * for x > 0, x != 1.
  * The complete elliptic integrals take the parameter m, not the modulus:
  * ELLIPTIC_E requires m <= 1 and ELLIPTIC_K requires m < 1. */
 LMMC_NUMERIC_API lmmc_numeric_result_t lmmc_numeric_real_q(
@@ -146,6 +157,13 @@ LMMC_NUMERIC_API lmmc_numeric_complex_result_t lmmc_numeric_real_principal_q(
 /* Principal functions of finite exact ratios. Signed zeros select the side of
  * each cut. ABS returns magnitude and +0; LN/LOG10 at zero, ATAN at +/-i,
  * ATANH at +/-1, LOG1P at -1 and COT/CSC at zero are DOMAIN.
+ * At negative x, EI and CI add +/-i*pi on the upper/lower bank, E1 adds
+ * -/+i*pi. LI is EI(Log z), with cuts on (-infinity,0) and (0,1).
+ * EI, E1, CI and LI exclude zero; LI also excludes one. GAMMA and DIGAMMA exclude
+ * nonpositive integers, ZETA excludes one. W0 has its cut below -1/e;
+ * W-1 excludes zero and takes its real values on [-1/e,0) on the upper
+ * bank only. ELLIPTIC_K and ELLIPTIC_E use sqrt(1-m), cut at m > 1;
+ * at m = 1 only E is finite. LOG_GAMMA remains real-only.
  * Both owned components and their final flags transfer together. */
 LMMC_NUMERIC_API lmmc_numeric_complex_result_t lmmc_numeric_complex_q(
     lmmc_numeric_function_t function, lmmc_numeric_real_view_t real,

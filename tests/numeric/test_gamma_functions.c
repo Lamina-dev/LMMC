@@ -96,6 +96,11 @@ static int references(int selected_precision) {
         CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "1", NULL, "-0.577215664901533", 0, &context));
         CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "1", "2", "-1.96351002602142", 0, &context));
         CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "1", "3", "-3.13203378002081", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-1", "2", "0.0364899739785765", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-3", "4", "-2.89412020004293", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-4.00000000000000000000000000000000001", NULL, "1e35", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-3.99999999999999999999999999999999999", NULL, "-1e35", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-1e1000", "3", "2303.30028006961", 0, &context));
         CHECK(beta_fixture("1", "2", "1", "2", "3.14159265358979", 0, &context));
         CHECK(beta_fixture("1", "3", "2", "3", "3.62759872846844", 0, &context));
         CHECK(beta_fixture("2.5", NULL, "3.25", NULL, "0.0430139311708892", 0, &context));
@@ -112,6 +117,8 @@ static int references(int selected_precision) {
             "-0.5772156649015328606065120900824024310421593359399235988057672348848677267776646709369470632917467495", 0, &context));
         CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "1", "3",
             "-3.132033780020806322996419074287268854155428296720418064192751203035170757168755063089433189618374967", 0, &context));
+        CHECK(fixture(LMMC_NUMERIC_DIGAMMA, "-7", "3",
+            "2.86033701278484009902623061192631544955720937994375108280570516092438099538617024916612037002225663", 0, &context));
         CHECK(beta_fixture("1", "3", "2", "3",
             "3.627598728468435701188156515284311464568132496185481151139769870776246362252707767368249976424120338", 0, &context));
         CHECK(beta_fixture("2.5", NULL, "3.25", NULL,
@@ -403,6 +410,8 @@ static int failures(void) {
     }
     result = evaluate(LMMC_NUMERIC_GAMMA, "-18", "6", &context);
     CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    result = evaluate(LMMC_NUMERIC_DIGAMMA, "-18", "6", &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
     result = beta("1", "0", "1", NULL, &context);
     CHECK(result.code == LMMC_NUMERIC_INVALID_ARGUMENT && !result.value);
     result = beta("1e300", NULL, "1e300", NULL, &context);
@@ -499,6 +508,47 @@ static int fault_case(lmmc_numeric_function_t function, int use_beta) {
     return 1;
 }
 
+/* mpmath 1.3, 165 decimal digits, rounded once to the requested precision. */
+static int exponential_integrals(void) {
+    lmmc_numeric_context_t context;
+    lmmc_numeric_result_t result;
+    CHECK(lmmc_numeric_context_init(&context, 100));
+    CHECK(fixture(LMMC_NUMERIC_EI, "2", NULL,
+        "4.954234356001890163379505130227035275518053562420042054527095254570707913298407190883096971852850163", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_E1, "2", NULL,
+        "0.04890051070806111956723983522804952231449218496302311632732287371169292871415219127926896100745164177", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_CI, "2", NULL,
+        "0.4229808287748649956985651531982558941357377563061876881101624557656023036996416214224698023378797897", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LI, "2", NULL,
+        "1.045163780117492784844588889194613136522615578151201575832909144075013205210359530172717405626383356", 0, &context));
+    CHECK(lmmc_numeric_context_init(&context, 25));
+    CHECK(fixture(LMMC_NUMERIC_EI, "-1", NULL, "-0.2193839343955202736771638", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LI, "1", "2", "-0.3786710430610879767272072", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EI, "0.372507410781366634461991866580119133535689497771654", NULL,
+                  "-2.00871963671118695854436e-52", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LI, "1.0000000000000000000000000000000000000000000000000000001", NULL,
+                  "-126.064964449770979760383", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_E1, "100", NULL, "3.683597761682032180235193e-46", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_E1, "100000", NULL, "3.562913936526288563559512e-43435", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_EI, "100000", NULL, "2.806691427621076953289199e43424", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_CI, "100000", NULL, "3.575879157293513569033318e-7", 0, &context));
+    context.decimal.round = LMMC_DECIMAL_ROUND_FLOOR;
+    CHECK(fixture(LMMC_NUMERIC_E1, "2", NULL, "0.04890051070806111956723983", 0, &context));
+    context.decimal.round = LMMC_DECIMAL_ROUND_CEILING;
+    CHECK(fixture(LMMC_NUMERIC_E1, "2", NULL, "0.04890051070806111956723984", 0, &context));
+    result = evaluate(LMMC_NUMERIC_EI, "0", NULL, &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    result = evaluate(LMMC_NUMERIC_E1, "-1", NULL, &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    result = evaluate(LMMC_NUMERIC_CI, "-1", NULL, &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    result = evaluate(LMMC_NUMERIC_LI, "3", "3", &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    result = evaluate(LMMC_NUMERIC_LI, "0", NULL, &context);
+    CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.value);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int argument;
     for (argument = 2; argument < argc; ++argument) {
@@ -520,13 +570,14 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         if (strcmp(argv[1], "exact_and_rounding") == 0) return exact_and_rounding() ? 0 : 1;
         if (strcmp(argv[1], "integrals_and_zeta") == 0) return integrals_and_zeta() ? 0 : 1;
+        if (strcmp(argv[1], "exponential_integrals") == 0) return exponential_integrals() ? 0 : 1;
         if (strcmp(argv[1], "recurrence") == 0) return recurrence() ? 0 : 1;
         if (strcmp(argv[1], "extremes") == 0) return extremes() ? 0 : 1;
         if (strcmp(argv[1], "extreme_ratios") == 0) return extreme_ratios() ? 0 : 1;
         if (strcmp(argv[1], "failures") == 0) return failures() ? 0 : 1;
     }
     if (argc != 1) return 1;
-    return references(0) && exact_and_rounding() && integrals_and_zeta() &&
+    return references(0) && exact_and_rounding() && integrals_and_zeta() && exponential_integrals() &&
         recurrence() && extremes() && extreme_ratios() && failures() &&
         fault_case(LMMC_NUMERIC_GAMMA, 0) && fault_case(LMMC_NUMERIC_LOG_GAMMA, 0) &&
         fault_case(LMMC_NUMERIC_DIGAMMA, 0) && fault_case(LMMC_NUMERIC_GAMMA, 1) ? 0 : 1;

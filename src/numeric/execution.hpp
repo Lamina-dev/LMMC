@@ -27,6 +27,12 @@ std::make_unsigned_t<std::underlying_type_t<Enum>> enum_value(const Enum &value)
     return bits;
 }
 
+inline void callback_checked(const lmmc_numeric_code_t &code, std::uint32_t status = 0) {
+    if (enum_value(code) > LMMC_NUMERIC_ITERATION_LIMIT)
+        throw Failure{LMMC_NUMERIC_INTERNAL_INVARIANT, status};
+    if (code != LMMC_NUMERIC_OK) throw Failure{code, status};
+}
+
 struct DeleteDecimal {
     void operator()(lmmc_decimal_t *value) const noexcept { lmmc_decimal_delete(value); }
 };

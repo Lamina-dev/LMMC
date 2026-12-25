@@ -29,10 +29,7 @@ public:
         ++evaluations_;
         flags = 0;
         const auto code = callback_(argument, output, user_, &a.context(), &flags);
-        const auto value = enum_value(code);
-        if (value > LMMC_NUMERIC_INTERNAL_INVARIANT)
-            throw Failure{LMMC_NUMERIC_INTERNAL_INVARIANT, flags};
-        if (code != LMMC_NUMERIC_OK) throw Failure{code, flags};
+        callback_checked(code, flags);
         a.check(1, flags, output);
         a.execution.step(0);
     }

@@ -1,5 +1,6 @@
 #include "complex_exact.hpp"
 #include "certified_real.hpp"
+#include "decimal_arithmetic.hpp"
 
 #include <lmmc/decimal_compare.h>
 #include <lmmc/decimal_convert.h>
@@ -11,7 +12,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numeric>
 #include <utility>
 #include <optional>
 
@@ -136,13 +136,7 @@ certified::exponent_parts certified::power_exponent(
         auto q = shift < 0 ? scaled(work, d.get(), -shift) : work.copy(d.get());
         bool native = native_integer(p.get(), result.numerator) && native_integer(q.get(), result.denominator);
         if (!native) {
-            auto x = work.copy(n.get()), y = work.copy(d.get());
-            while (!lmmc_decimal_is_zero(y.get())) {
-                auto remainder = work.binary(lmmc_decimal_remainder_q, x.get(), y.get(),
-                                             LMMC_DECIMAL_ROUND_HALF_EVEN);
-                x = std::move(y);
-                y = std::move(remainder);
-            }
+            auto x = positive_gcd(n.get(), d.get(), execution);
             n = work.binary(lmmc_decimal_divint_q, n.get(), x.get(), LMMC_DECIMAL_ROUND_HALF_EVEN);
             d = work.binary(lmmc_decimal_divint_q, d.get(), x.get(), LMMC_DECIMAL_ROUND_HALF_EVEN);
             p = shift > 0 ? scaled(work, n.get(), shift) : work.copy(n.get());
@@ -150,7 +144,7 @@ certified::exponent_parts certified::power_exponent(
             native = native_integer(p.get(), result.numerator) && native_integer(q.get(), result.denominator);
         }
         if (native) {
-            const auto common = std::gcd(result.numerator, result.denominator);
+            const auto common = lmmc_decimal_gcd_u64(result.numerator, result.denominator);
             result.numerator /= common;
             result.denominator /= common;
         } else result.denominator = 0;
@@ -555,8 +549,10 @@ Interval atan_interval(Work &work, const Interval &x) {
     return {std::move(lower.lo), std::move(upper.hi)};
 }
 
-Interval angle_interval(Work &work, const Interval &x, const Interval &y,
-                        bool negative_x, bool negative_y) {
+} // namespace
+
+certified::Interval certified::angle_interval(Work &work, const Interval &x, const Interval &y,
+                                              bool negative_x, bool negative_y) {
     Interval result;
     if (lmmc_decimal_is_zero(y.hi.get())) {
         result = negative_x ? pi_interval(work) : work.integer(0);
@@ -574,6 +570,8 @@ Interval angle_interval(Work &work, const Interval &x, const Interval &y,
     }
     return negative_y ? work.negative(result) : std::move(result);
 }
+
+namespace {
 
 Interval relative_bound(Work &work, const Interval &value, bool above) {
     auto epsilon = work.point(work.small(1, -work.precision()).get());
@@ -735,8 +733,6 @@ Interval gap_from_one(Work &work, lmmc_numeric_real_view_t magnitude, bool outsi
     auto d = work.point(magnitude.denominator ? magnitude.denominator : one.get());
     return work.divide(outside ? work.subtract(n, d) : work.subtract(d, n), d);
 }
-
-struct complex_enclosure { Interval real; Interval imaginary; };
 
 std::optional<complex_enclosure> small_complex_inverse(Work &work, lmmc_numeric_function_t function,
     const Interval &u, const Interval &v, bool negative_x, bool negative_y) {
@@ -1739,7 +1735,7 @@ static lmmc_numeric_result_t real_result(const lmmc_numeric_function_t &function
     lmmc_numeric_real_view_t input, const lmmc_numeric_context_t *context) {
     using namespace lmmc::numeric;
     const auto kind = enum_value(function);
-    if (kind >= LMMC_NUMERIC_ERF && kind <= LMMC_NUMERIC_ELLIPTIC_K)
+    if (kind >= LMMC_NUMERIC_ERF && kind <= LMMC_NUMERIC_LI)
         return certified::special_real(function, input, context);
     return guarded<lmmc_numeric_result_t>([&]() -> lmmc_numeric_result_t {
         Execution execution(context);
@@ -1919,7 +1915,7 @@ lmmc_numeric_complex_result_t lmmc_numeric_real_principal_q(lmmc_numeric_functio
         Execution execution(context);
         if (!infinite_atan(function, input)) validate_view(input, execution);
         const auto kind = enum_value(function);
-        if (kind >= LMMC_NUMERIC_TAN && kind <= LMMC_NUMERIC_LOG1P) {
+        if (kind >= LMMC_NUMERIC_TAN && kind <= LMMC_NUMERIC_LI && kind != LMMC_NUMERIC_LOG_GAMMA) {
             auto zero = execution.make();
             return lmmc_numeric_complex_q(function, input, {zero.get(), nullptr}, context);
         }
@@ -2109,7 +2105,7 @@ lmmc_numeric_complex_result_t lmmc_numeric_complex_q(lmmc_numeric_function_t fun
         validate_view(real, execution);
         validate_view(imaginary, execution);
         const auto kind = enum_value(function);
-        if (kind > LMMC_NUMERIC_LOG1P)
+        if (kind > LMMC_NUMERIC_LI || kind == LMMC_NUMERIC_LOG_GAMMA)
             throw Failure{LMMC_NUMERIC_INVALID_ARGUMENT};
         const bool real_zero = lmmc_decimal_is_zero(real.numerator) != 0;
         const bool imaginary_zero = lmmc_decimal_is_zero(imaginary.numerator) != 0;
@@ -2117,7 +2113,24 @@ lmmc_numeric_complex_result_t lmmc_numeric_complex_q(lmmc_numeric_function_t fun
             real_zero && imaginary_zero) throw Failure{LMMC_NUMERIC_DOMAIN};
         auto target = context->decimal;
         Work initial(target.precision, execution);
-        if (function >= LMMC_NUMERIC_TAN) elementary_domain(initial, function, real, imaginary, false);
+        const bool special = kind >= LMMC_NUMERIC_ERF;
+        if (special && imaginary_zero && kind < LMMC_NUMERIC_EI &&
+            !(kind == LMMC_NUMERIC_LAMBERT_W_MINUS_ONE && lmmc_decimal_sign(imaginary.numerator))) {
+            auto result = certified::special_real(function, real, context);
+            Decimal value(result.value);
+            if (result.code == LMMC_NUMERIC_OK) {
+                const bool decreasing = kind == LMMC_NUMERIC_ERFC || kind == LMMC_NUMERIC_ELLIPTIC_E ||
+                    kind == LMMC_NUMERIC_LAMBERT_W_MINUS_ONE;
+                auto zero = zero_with_sign(initial, decreasing != (lmmc_decimal_sign(imaginary.numerator) != 0));
+                return {LMMC_NUMERIC_OK, result.status, value.release(), zero.lo.release()};
+            }
+            if (result.code != LMMC_NUMERIC_DOMAIN ||
+                (kind != LMMC_NUMERIC_LAMBERT_W && kind != LMMC_NUMERIC_LAMBERT_W_MINUS_ONE &&
+                 kind != LMMC_NUMERIC_ELLIPTIC_E && kind != LMMC_NUMERIC_ELLIPTIC_K))
+                throw Failure{result.code, result.status};
+        }
+        if (!special && function >= LMMC_NUMERIC_TAN)
+            elementary_domain(initial, function, real, imaginary, false);
         if (function == LMMC_NUMERIC_ATAN && real_zero) {
             auto magnitude = lmmc_decimal_sign(imaginary.numerator) ?
                 initial.negate(imaginary.numerator) : initial.copy(imaginary.numerator);
@@ -2125,7 +2138,7 @@ lmmc_numeric_complex_result_t lmmc_numeric_complex_q(lmmc_numeric_function_t fun
             if (initial.compare(magnitude.get(), imaginary.denominator ? imaginary.denominator : one.get()) == 0)
                 throw Failure{LMMC_NUMERIC_DOMAIN};
         }
-        auto precision = target.precision;
+        auto precision = target.precision + (special ? 16 : 0);
         if (function == LMMC_NUMERIC_SIN || function == LMMC_NUMERIC_COS || function == LMMC_NUMERIC_EXP) {
             const auto input = function == LMMC_NUMERIC_EXP ? imaginary : real;
             const auto scale = adjusted(input.numerator) -
@@ -2138,7 +2151,8 @@ lmmc_numeric_complex_result_t lmmc_numeric_complex_q(lmmc_numeric_function_t fun
         for (;;) {
             Work work(precision, execution, true);
             try {
-                auto value = function >= LMMC_NUMERIC_TAN ?
+                auto value = special ? certified::special_complex(work, function, real, imaginary) :
+                    function >= LMMC_NUMERIC_TAN ?
                     elementary_interval(work, function, real, imaginary, execution) :
                     complex_interval(work, function, real, imaginary, execution);
                 // Nonzero elementary components at rational complex inputs

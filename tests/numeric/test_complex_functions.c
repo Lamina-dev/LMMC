@@ -410,6 +410,129 @@ static int arguments(void) {
     return 1;
 }
 
+/* mpmath 1.3 at 165 digits. On cuts use the one-sided limit, not the
+ * real-valued PV or the library's choice of bank for an exact real. */
+static int special(void) {
+    static const struct {
+        lmmc_numeric_function_t function;
+        const char *x, *y, *real, *imaginary;
+    } cases[] = {
+        {LMMC_NUMERIC_EI, "1", "1", "1.764625985563854068426738", "2.387769851510522419262792"},
+        {LMMC_NUMERIC_E1, "1", "1", "0.000281624451981418325509928", "-0.1793245350393589401452841"},
+        {LMMC_NUMERIC_E1, "100", "5", "1.216813036376800401301681e-46", "3.472040791584635844437875e-46"},
+        {LMMC_NUMERIC_SI, "0.1", "0.1", "0.1001110444217736072906759", "0.09988882224490285753377896"},
+        {LMMC_NUMERIC_SI, "0", "-1", "0", "-1.057250875375728514571842"},
+        {LMMC_NUMERIC_SI, "1e-50", "1e-50", "1e-50", "1e-50"},
+        {LMMC_NUMERIC_CI, "-1", "1", "0.8821721805559363250506141", "2.85434352006983729893536"},
+        {LMMC_NUMERIC_LI, "1", "1", "0.6139116692211955085733606", "2.059584214192577631503059"},
+        {LMMC_NUMERIC_GAMMA, "-1", "2", "-0.0323612885501927256868232", "0.01122942423463261735043407"},
+        {LMMC_NUMERIC_GAMMA, "-3", "1", "-0.04980156681183560427136911", "0.01549498283018106851249551"},
+        {LMMC_NUMERIC_DIGAMMA, "-0.5", "0", "0.03648997397857652055902367", "0"},
+        {LMMC_NUMERIC_DIGAMMA, "1", "1", "0.09465032062247697727187848", "1.076674047468581174134051"},
+        {LMMC_NUMERIC_DIGAMMA, "-3", "1.5", "1.339056914584561609103153", "2.739255000472569250199354"},
+        {LMMC_NUMERIC_ERF, "0", "5", "0", "8298273880.676803516146223"},
+        {LMMC_NUMERIC_ERFC, "1", "1", "-0.3161512816979476448802711", "-0.1904534692378346862841089"},
+        {LMMC_NUMERIC_ERFC, "0", "-2", "1", "18.56480241457555259870429"},
+        {LMMC_NUMERIC_ERFC, "6", "1", "5.307799800608041009456991e-17", "2.277635033369248985669327e-17"},
+        {LMMC_NUMERIC_ERFC, "20", "3", "3.110430386730125616093721e-172", "-3.004114330822886180305548e-172"},
+        {LMMC_NUMERIC_ZETA, "-1", "2", "0.1689156697708344181419553", "-0.07051598890825442300206597"},
+        {LMMC_NUMERIC_ZETA, "1", "1e-9", "0.5772156649015328606113573", "-999999999.9999999999271842"},
+        {LMMC_NUMERIC_ZETA, "0.5", "14", "0.0222411426099935892462132", "-0.1032581232664500579023631"},
+        {LMMC_NUMERIC_ZETA, "1000", "2", "1", "-9.174240261052402400999321e-302"},
+        {LMMC_NUMERIC_LAMBERT_W, "1", "1", "0.6569660692304364058739352", "0.325450339413415029989282"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "1", "1", "-0.9869695732212752341482246", "-3.663857003284791987468304"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-0.01", "0.001", "-6.467086929211228134752616", "-0.1178969330384858964456675"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "1", "0", "-1.533913319793574507919741", "-4.375185153061898385470907"},
+        {LMMC_NUMERIC_LAMBERT_W, "-0.2", "1e-36", "-0.259171101819073745056652", "1.749196760921835835527351e-36"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-0.2", "1e-36", "-2.542641357773526424293806", "-8.24119405641790449618856e-36"},
+        {LMMC_NUMERIC_LAMBERT_W, "-0.2", "-1e-36", "-0.259171101819073745056652", "-1.749196760921835835527351e-36"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-0.2", "-1e-36", "-3.722320484923165253986991", "-7.387230210574593083003917"},
+        {LMMC_NUMERIC_LAMBERT_W, "1000", "1000", "5.535896519267195268837775", "0.6657180720800407811329831"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "1000", "1000", "5.291356682445217850093895", "-4.764712010577528869361782"},
+        {LMMC_NUMERIC_LAMBERT_W, "-0.3678794411714423215955237701614608674458111310317678345078368", "1e-66",
+            "-1", "2.829646986714923623710884e-35"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-0.3678794411714423215955237701614608674458111310317678345078368", "1e-66",
+            "-1", "-2.829646986714923623710884e-35"},
+        {LMMC_NUMERIC_ELLIPTIC_K, "1", "1", "1.509236954051272829268316", "0.6251464152026968842701188"},
+        {LMMC_NUMERIC_ELLIPTIC_E, "1", "1", "1.283840957898244583129453", "-0.531784336691518627165908"},
+        {LMMC_NUMERIC_ELLIPTIC_K, "1", "1e-40", "47.43799622100080429919429", "0.7853981633974483096156608"},
+        {LMMC_NUMERIC_EI, "-1", "0", "-0.2193839343955202736771638", "3.141592653589793238462643"},
+        {LMMC_NUMERIC_EI, "-1", "-0", "-0.2193839343955202736771638", "-3.141592653589793238462643"},
+        {LMMC_NUMERIC_E1, "-1", "0", "-1.895117816355936755466521", "-3.141592653589793238462643"},
+        {LMMC_NUMERIC_E1, "-1", "-0", "-1.895117816355936755466521", "3.141592653589793238462643"},
+        {LMMC_NUMERIC_CI, "-1", "-0", "0.3374039229009681346626462", "-3.141592653589793238462643"},
+        {LMMC_NUMERIC_LI, "0.5", "0", "-0.3786710430610879767272072", "3.141592653589793238462643"},
+        {LMMC_NUMERIC_LI, "-1", "-0", "0.07366791204642548599010097", "-3.422733378777362789592375"},
+        {LMMC_NUMERIC_LAMBERT_W, "-1", "-0", "-0.3181315052047641353126543", "-1.337235701430689408901162"},
+        {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-1", "-0", "-2.062277729598283884978487", "-7.588631178472512622568924"},
+        {LMMC_NUMERIC_ELLIPTIC_K, "2", "0", "1.31102877714605990523242", "1.31102877714605990523242"},
+        {LMMC_NUMERIC_ELLIPTIC_K, "2", "-0", "1.31102877714605990523242", "-1.31102877714605990523242"},
+        {LMMC_NUMERIC_ELLIPTIC_E, "2", "0", "0.5990701173677961037199612", "-0.5990701173677961037199612"},
+        {LMMC_NUMERIC_ELLIPTIC_E, "2", "-0", "0.5990701173677961037199612", "0.5990701173677961037199612"}
+    };
+    static const struct { lmmc_numeric_function_t function; const char *x; } poles[] = {
+        {LMMC_NUMERIC_GAMMA, "-2"}, {LMMC_NUMERIC_ZETA, "1"}, {LMMC_NUMERIC_EI, "0"},
+        {LMMC_NUMERIC_DIGAMMA, "-3"},
+        {LMMC_NUMERIC_E1, "0"}, {LMMC_NUMERIC_CI, "0"}, {LMMC_NUMERIC_LI, "0"},
+        {LMMC_NUMERIC_LI, "1"}, {LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "0"}, {LMMC_NUMERIC_ELLIPTIC_K, "1"}
+    };
+    lmmc_numeric_context_t context;
+    size_t i;
+    CHECK(lmmc_numeric_context_init(&context, 25));
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        if (!fixture(cases[i].function, cases[i].x, NULL, cases[i].y, NULL,
+                     cases[i].real, cases[i].imaginary, 0, &context)) {
+            fprintf(stderr, "special case %zu\n", i);
+            return 0;
+        }
+    }
+    for (i = 0; i < sizeof(poles) / sizeof(poles[0]); ++i) {
+        lmmc_numeric_complex_result_t result = evaluate(poles[i].function, poles[i].x, NULL, "0", NULL, &context);
+        CHECK(result.code == LMMC_NUMERIC_DOMAIN && !result.real && !result.imaginary);
+    }
+    for (i = LMMC_NUMERIC_ERF; i <= LMMC_NUMERIC_LI; ++i) {
+        if (i == LMMC_NUMERIC_LOG_GAMMA) continue;
+        work accounting = {0, 120, 0};
+        context.charge = charge;
+        context.work_user = &accounting;
+        lmmc_numeric_complex_result_t result = evaluate((lmmc_numeric_function_t)i, "1", "3", "2", "5", &context);
+        CHECK(result.code == LMMC_NUMERIC_INTERRUPTED && !result.real && !result.imaginary);
+    }
+    context.charge = NULL;
+    context.work_user = NULL;
+    CHECK(fixture(LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-1", "10", "0", NULL,
+                  "-3.577152063957297218409392", "-0", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_LAMBERT_W_MINUS_ONE, "-1", "10", "-0", NULL,
+                  "-4.449098178700889864086716", "-7.307060789217608631014417", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_E1, "1", "3", "2", "3",
+                  "0.1118554570953925337090154", "-0.5528931367640526780094287", 0, &context));
+    CHECK(lmmc_numeric_context_init(&context, 15));
+    for (i = 0; i <= 1; ++i) {
+        lmmc_decimal_t *x = number("-0.367879441171442334024277442949824035167694091796875");
+        lmmc_numeric_complex_result_t result = lmmc_numeric_real_principal_q(
+            i ? LMMC_NUMERIC_LAMBERT_W_MINUS_ONE : LMMC_NUMERIC_LAMBERT_W,
+            (lmmc_numeric_real_view_t){x, NULL}, &context);
+        lmmc_decimal_delete(x);
+        CHECK(result.code == LMMC_NUMERIC_OK && equal(result.real, "-1"));
+        CHECK(equal(result.imaginary, i ? "-8.22007971483662e-9" : "8.22007971483662e-9"));
+        release(result);
+    }
+    CHECK(lmmc_numeric_context_init(&context, 100));
+    CHECK(fixture(LMMC_NUMERIC_SI, "1", NULL, "1", NULL,
+        "1.104222658235581739558753969850167529521414121894665247941707952040589743278928710193367016496981375",
+        "0.8824538050079177433761240446949484484202730675303232627058793080290918425414783551917728559240516168", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ERF, "1", NULL, "1", NULL,
+        "1.316151281697947644880271080243670369027706529252016378147339762622543139210274187678640989140299866",
+        "0.1904534692378346862841088619691624424377773097507147313458981700299831323078068298654087440735029141", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_GAMMA, "1", NULL, "1", NULL,
+        "0.4980156681183560427136911174621980919529629675876500928926429549984583004359819345078945042826705814",
+        "-0.1549498283018106851249551304838866051958796520793249302658802767988608014911385390129513664794630707", 0, &context));
+    CHECK(fixture(LMMC_NUMERIC_ZETA, "1", NULL, "1", NULL,
+        "0.5821580597520036481994631679142592018779893168265346457211022746866661796063967899266992413081839624",
+        "-0.9268485643308070765364243139175007740534548938739434276848714163104334458604080155231113449941313334", 0, &context));
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int argument;
     for (argument = 2; argument < argc; ++argument) {
@@ -434,9 +557,11 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "scales") == 0) return scales() ? 0 : 1;
         if (strcmp(argv[1], "failures") == 0) return failures() ? 0 : 1;
         if (strcmp(argv[1], "arguments") == 0) return arguments() ? 0 : 1;
+        if (strcmp(argv[1], "special") == 0) return special() ? 0 : 1;
     }
     if (argc != 1) return 1;
-    if (!references(0, -1) || !exact_components() || !cuts_and_axes() || !scales() || !failures() || !arguments()) return 1;
+    if (!references(0, -1) || !exact_components() || !cuts_and_axes() || !scales() ||
+        !failures() || !arguments() || !special()) return 1;
     for (f = LMMC_NUMERIC_SIN; f <= LMMC_NUMERIC_ATAN; ++f)
         if (!fault_case((lmmc_numeric_function_t)f)) return 1;
     return 0;
