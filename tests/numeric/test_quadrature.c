@@ -588,6 +588,12 @@ static int singular_endpoints(int selected_precision) {
         CHECK(result.code == LMMC_NUMERIC_OK && !f.endpoint && near(result.value, "1", "1e-10"));
         CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) <= 0);
         release(result);
+        reset(&f);
+        f.request.method = LMMC_NUMERIC_QUADRATURE_GAUSS_KRONROD;
+        result = lmmc_numeric_quadrature_q(&f.request, &f.context);
+        CHECK(result.code == LMMC_NUMERIC_OK && !f.endpoint && near(result.value, "1", "1e-10"));
+        CHECK(result.absolute_error && compare(result.absolute_error, f.request.absolute_tolerance) <= 0);
+        release(result);
         clear(&f);
     }
     return 1;
